@@ -5,4 +5,5 @@ pub mod json;
 pub mod keys;
 pub mod replica;
 pub mod resolve;
+pub mod s3;
 pub mod sync;

@@ -29,6 +29,9 @@ fun SavedPasswordField(
     hasStored: Boolean,
     update: ((String?) -> String?) -> Unit,
     label: Int = R.string.edit_password,
+    savedHint: Int = R.string.edit_password_saved,
+    forgetLabel: Int = R.string.edit_password_forget,
+    forgottenHint: Int = R.string.edit_password_forgotten,
 ) {
     val forgetting = newPassword == ""
     val field = rememberTextFieldState(newPassword.orEmpty())
@@ -43,8 +46,8 @@ fun SavedPasswordField(
         label = { Text(stringResource(label)) },
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
         supportingText = when {
-            forgetting -> ({ Text(stringResource(R.string.edit_password_forgotten)) })
-            hasStored && newPassword == null -> ({ Text(stringResource(R.string.edit_password_saved)) })
+            forgetting -> ({ Text(stringResource(forgottenHint)) })
+            hasStored && newPassword == null -> ({ Text(stringResource(savedHint)) })
             else -> null
         },
         modifier = Modifier.fillMaxWidth(),
@@ -54,7 +57,7 @@ fun SavedPasswordField(
             field.clearText()
             update { "" }
         }) {
-            Text(stringResource(R.string.edit_password_forget))
+            Text(stringResource(forgetLabel))
         }
     }
 }

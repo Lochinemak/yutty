@@ -144,7 +144,7 @@ pub fn inspect_private_key(private_key: String, passphrase: Option<String>) -> K
     }
 }
 
-fn password_change(p: PasswordChange) -> VaultPasswordChange {
+pub(crate) fn password_change(p: PasswordChange) -> VaultPasswordChange {
     match p {
         PasswordChange::Keep => VaultPasswordChange::Keep,
         PasswordChange::Set { value } => VaultPasswordChange::Set(value),
@@ -176,7 +176,7 @@ pub struct HostInput {
 pub struct Vault {
     path: PathBuf,
     key: Zeroizing<Vec<u8>>,
-    inner: Mutex<Replica>,
+    pub(crate) inner: Mutex<Replica>,
     revision: AtomicU64,
 }
 
@@ -375,11 +375,11 @@ impl Vault {
 impl Vault {
     /// Applies `f` to a copy, persists it, then publishes it. A failed write
     /// leaves memory and disk as they were.
-    fn update<T>(&self, f: impl FnOnce(&mut Replica) -> Result<T, FfiError>) -> Result<T, FfiError> {
+    pub(crate) fn update<T>(&self, f: impl FnOnce(&mut Replica) -> Result<T, FfiError>) -> Result<T, FfiError> {
         let mut guard = self.inner.lock().unwrap();
         let mut next = guard.clone();
         let out = f(&mut next)?;
-        if next.state.vector != guard.state.vector {
+        if next.state.vector != guard.state.vector || next.local != guard.local || next.device_id != guard.device_id {
             self.persist(&next)?;
             *guard = next;
             self.revision.fetch_add(1, Ordering::AcqRel);
@@ -426,7 +426,7 @@ impl Vault {
     }
 }
 
-fn vault_err(e: impl std::fmt::Display) -> FfiError {
+pub(crate) fn vault_err(e: impl std::fmt::Display) -> FfiError {
     FfiError::Vault { detail: e.to_string() }
 }
 
@@ -436,7 +436,7 @@ impl From<ReplicaError> for FfiError {
     }
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 

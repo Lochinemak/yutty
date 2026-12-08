@@ -84,6 +84,7 @@ fun SettingsScreen(
     onBack: () -> Unit,
     onDiagnostics: () -> Unit,
     onLicenses: () -> Unit,
+    onSync: () -> Unit,
     vm: SettingsViewModel = viewModel { SettingsViewModel(graph) },
 ) {
     val prefs by vm.terminal.collectAsStateWithLifecycle()
@@ -102,6 +103,7 @@ fun SettingsScreen(
         },
     ) { padding ->
         LazyColumn(contentPadding = padding, modifier = Modifier.fillMaxSize()) {
+            item(key = "sync") { Link(stringResource(R.string.sync_settings_row), onSync) }
             item(key = "font") {
                 Section(stringResource(R.string.settings_font)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {

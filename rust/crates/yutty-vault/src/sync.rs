@@ -76,6 +76,32 @@ pub fn absorb(expected: &State, device: &str, remote: &State) -> Result<State, S
     merge_states(expected, remote).map_err(|e| if e.is_lineage_break() { SyncError::Lineage(e) } else { SyncError::Invalid(e) })
 }
 
+/// What a read-only pull did (s3.md §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullOutcome {
+    /// The remote was merged; `changed` says whether the replica gained anything.
+    Merged { changed: bool },
+    /// The provider has no sync file yet.
+    NoFile,
+    /// The provider holds a schema-1 file: the desktop has not enabled
+    /// convergent sync, so there is nothing Yutty may merge.
+    OldFormat,
+}
+
+/// Downloads never write to the provider. Returns the replica state to keep
+/// (unchanged unless merged). Errors leave the replica as it was.
+pub fn pull(expected: &State, device: &str, bytes: Option<&[u8]>, password: &str) -> Result<(State, PullOutcome), SyncError> {
+    match open_remote(bytes, password)? {
+        Remote::Missing => Ok((expected.clone(), PullOutcome::NoFile)),
+        Remote::V1 { .. } => Ok((expected.clone(), PullOutcome::OldFormat)),
+        Remote::V2 { state, .. } => {
+            let merged = absorb(expected, device, &state)?;
+            let changed = merged.vector != expected.vector;
+            Ok((merged, PullOutcome::Merged { changed }))
+        }
+    }
+}
+
 /// Whether a provider needs a new file. A missing file is never created
 /// here and a v1 file is never overwritten: both need the user.
 pub fn needs_upload(remote: &Remote, expected: &State) -> bool {
@@ -264,5 +290,26 @@ mod tests {
         ]).unwrap();
         let t = apply_batch(&s, "b", 2, &[Mutation::EntityDelete { collection: "hosts".into(), entity_id: "h1".into() }]).unwrap();
         assert_eq!(deletions(&s, &t).unwrap(), vec![("hosts".to_string(), "h1".to_string())]);
+    }
+
+    #[test]
+    fn read_only_pull() {
+        let desk = apply_batch(&State::default(), "desk", 10, &[set("a", json!(1))]).unwrap();
+        let file = upload(&desk, "desk", 0);
+        // Yutty has its own edit; the pull adds the desktop's and keeps it.
+        let mine = apply_batch(&State::default(), "yut", 5, &[set("b", json!(2))]).unwrap();
+        let (s, o) = pull(&mine, "yut", Some(&file), PW).unwrap();
+        assert_eq!(o, PullOutcome::Merged { changed: true });
+        assert_eq!(materialize_payload(&s, 0).unwrap()["settings"], json!({"a": 1, "b": 2}));
+        let (_, o) = pull(&s, "yut", Some(&file), PW).unwrap();
+        assert_eq!(o, PullOutcome::Merged { changed: false });
+
+        assert_eq!(pull(&mine, "yut", None, PW).unwrap().1, PullOutcome::NoFile);
+        assert!(matches!(pull(&mine, "yut", Some(&file), "wrong"), Err(SyncError::Envelope(EnvelopeError::Authentication))));
+        // Our own writes on the remote that we no longer hold: refused.
+        let rolled = apply_batch(&State::default(), "yut", 1, &[set("x", json!(0)), set("y", json!(0))]).unwrap();
+        let file = upload(&rolled, "yut", 0);
+        let behind = apply_batch(&State::default(), "yut", 1, &[set("x", json!(0))]).unwrap();
+        assert!(matches!(pull(&behind, "yut", Some(&file), PW), Err(SyncError::RolledBack { .. })));
     }
 }

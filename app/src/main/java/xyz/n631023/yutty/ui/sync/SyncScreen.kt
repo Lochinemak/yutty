@@ -1,0 +1,317 @@
+package xyz.n631023.yutty.ui.sync
+
+import android.text.format.DateUtils
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import xyz.n631023.yutty.AppGraph
+import xyz.n631023.yutty.R
+import xyz.n631023.yutty.core.FfiException
+import xyz.n631023.yutty.core.PullResult
+import xyz.n631023.yutty.data.S3Draft
+import xyz.n631023.yutty.data.SyncState
+import xyz.n631023.yutty.ui.common.SavedPasswordField
+
+/** A user-facing message for a sync outcome. */
+sealed interface SyncMessage {
+    data class Res(val id: Int, val arg: String? = null) : SyncMessage
+}
+
+fun messageFor(result: PullResult): SyncMessage.Res = when (result) {
+    is PullResult.Merged -> SyncMessage.Res(if (result.changed) R.string.sync_result_new else R.string.sync_result_merged)
+    PullResult.Unchanged -> SyncMessage.Res(R.string.sync_result_merged)
+    PullResult.NoFile -> SyncMessage.Res(R.string.sync_result_no_file)
+    PullResult.OldFormat -> SyncMessage.Res(R.string.sync_result_old_format)
+}
+
+fun messageFor(reason: String?, detail: String?): SyncMessage.Res = when (reason) {
+    "config" -> SyncMessage.Res(R.string.sync_error_config, detail)
+    "credentials" -> SyncMessage.Res(R.string.sync_error_credentials, detail)
+    "network" -> SyncMessage.Res(R.string.sync_error_network, detail)
+    "password" -> SyncMessage.Res(R.string.sync_error_password)
+    "lineage" -> SyncMessage.Res(R.string.sync_error_lineage)
+    "rollback" -> SyncMessage.Res(R.string.sync_error_rollback)
+    else -> SyncMessage.Res(R.string.sync_error_invalid, detail)
+}
+
+fun Throwable.syncMessage(): SyncMessage.Res =
+    if (this is FfiException.Sync) messageFor(reason, detail) else SyncMessage.Res(R.string.sync_error_invalid, message)
+
+class SyncViewModel(private val graph: AppGraph) : ViewModel() {
+    val state = graph.sync.state
+    private val _draft = MutableStateFlow<S3Draft?>(null)
+    val draft = _draft.asStateFlow()
+    /** Bumps on every save so the secret fields start empty again. */
+    var generation by mutableStateOf(0)
+        private set
+    private val _messages = MutableSharedFlow<SyncMessage.Res>(extraBufferCapacity = 1)
+    val messages = _messages.asSharedFlow()
+
+    init {
+        viewModelScope.launch { _draft.value = graph.sync.draft() }
+    }
+
+    fun edit(transform: (S3Draft) -> S3Draft) {
+        _draft.value = _draft.value?.let(transform)
+    }
+
+    fun saveAndSync() {
+        val d = _draft.value ?: return
+        viewModelScope.launch {
+            graph.sync.save(d)
+            // Show what is saved now: secrets become "saved", not "typed".
+            _draft.value = graph.sync.draft()
+            generation++
+            run(force = true)
+        }
+    }
+
+    fun syncNow() = viewModelScope.launch { run(force = false) }
+
+    private suspend fun run(force: Boolean) {
+        if (!graph.sync.state.value.configured) return
+        val msg = runCatching { graph.sync.sync(force) }.fold({ messageFor(it) }, { it.syncMessage() })
+        _messages.tryEmit(msg)
+    }
+
+    fun remove(onDone: () -> Unit) = viewModelScope.launch {
+        graph.sync.clear()
+        onDone()
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SyncScreen(graph: AppGraph, onBack: () -> Unit, vm: SyncViewModel = viewModel { SyncViewModel(graph) }) {
+    val state by vm.state.collectAsStateWithLifecycle()
+    val draft by vm.draft.collectAsStateWithLifecycle()
+    val snackbar = remember { SnackbarHostState() }
+    val resources = LocalResources.current
+    var confirmRemove by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(vm) {
+        vm.messages.collect { m -> snackbar.showSnackbar(resources.getString(m.id, m.arg.orEmpty())) }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(stringResource(R.string.sync_title)) },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.back))
+                    }
+                },
+            )
+        },
+        snackbarHost = { SnackbarHost(snackbar) },
+    ) { padding ->
+        val d = draft ?: return@Scaffold
+        Column(
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp)
+                .animateContentSize(),
+        ) {
+            Text(
+                stringResource(R.string.sync_intro),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            AnimatedVisibility(state.configured) {
+                StatusCard(state, onSync = vm::syncNow)
+            }
+
+            Field(R.string.sync_endpoint, d.endpoint, placeholder = R.string.sync_endpoint_hint, keyboard = KeyboardType.Uri,
+                supporting = if (d.endpoint.trim().startsWith("http://", ignoreCase = true)) R.string.sync_endpoint_cleartext else null,
+            ) { v -> vm.edit { it.copy(endpoint = v) } }
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Field(R.string.sync_region, d.region, Modifier.weight(1f), placeholder = null) { v -> vm.edit { it.copy(region = v) } }
+                Field(R.string.sync_bucket, d.bucket, Modifier.weight(1f)) { v -> vm.edit { it.copy(bucket = v) } }
+            }
+            Field(R.string.sync_prefix, d.prefix) { v -> vm.edit { it.copy(prefix = v) } }
+            Field(R.string.sync_access_key, d.accessKeyId, keyboard = KeyboardType.Ascii) { v -> vm.edit { it.copy(accessKeyId = v) } }
+            key(vm.generation) {
+                SecretField(R.string.sync_secret, d.newSecret, d.hasSecret) { f -> vm.edit { it.copy(newSecret = f(it.newSecret)) } }
+                SecretField(R.string.sync_session_token, d.newSessionToken, d.hasSessionToken) { f ->
+                    vm.edit { it.copy(newSessionToken = f(it.newSessionToken)) }
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(R.string.sync_path_style), style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        stringResource(R.string.sync_path_style_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(checked = d.pathStyle, onCheckedChange = { v -> vm.edit { it.copy(pathStyle = v) } })
+            }
+            key(vm.generation) {
+                SecretField(R.string.sync_master_password, d.newMasterPassword, d.hasMasterPassword) { f ->
+                    vm.edit { it.copy(newMasterPassword = f(it.newMasterPassword)) }
+                }
+            }
+            Button(onClick = vm::saveAndSync, enabled = !state.running, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.sync_save_and_sync))
+            }
+            if (state.configured) {
+                TextButton(onClick = { confirmRemove = true }) {
+                    Text(stringResource(R.string.sync_remove), color = MaterialTheme.colorScheme.error)
+                }
+            }
+        }
+    }
+
+    if (confirmRemove) {
+        AlertDialog(
+            onDismissRequest = { confirmRemove = false },
+            text = { Text(stringResource(R.string.sync_remove_confirm)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmRemove = false
+                    vm.remove(onBack)
+                }) { Text(stringResource(R.string.edit_delete), color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmRemove = false }) { Text(stringResource(R.string.cancel)) } },
+        )
+    }
+}
+
+@Composable
+private fun StatusCard(state: SyncState, onSync: () -> Unit) {
+    val error = state.lastResult == "error"
+    Card(
+        colors = if (error) {
+            CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+        } else {
+            CardDefaults.cardColors()
+        },
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(16.dp)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    state.lastSuccessMs?.let {
+                        val now = System.currentTimeMillis()
+                        val ago = if (now - it < DateUtils.MINUTE_IN_MILLIS) {
+                            stringResource(R.string.sync_just_now)
+                        } else {
+                            DateUtils.getRelativeTimeSpanString(it, now, DateUtils.MINUTE_IN_MILLIS).toString()
+                        }
+                        stringResource(R.string.sync_last, ago)
+                    } ?: stringResource(R.string.sync_never),
+                    style = MaterialTheme.typography.titleSmall,
+                )
+                val m = when (state.lastResult) {
+                    "error" -> messageFor(state.errorReason, state.errorDetail)
+                    "noFile" -> messageFor(PullResult.NoFile)
+                    "oldFormat" -> messageFor(PullResult.OldFormat)
+                    null -> null
+                    else -> SyncMessage.Res(R.string.sync_result_merged)
+                }
+                if (m != null) Text(stringResource(m.id, m.arg.orEmpty()), style = MaterialTheme.typography.bodySmall)
+            }
+            Spacer(Modifier.width(12.dp))
+            if (state.running) {
+                CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+            } else {
+                OutlinedButton(onClick = onSync) { Text(stringResource(R.string.sync_now)) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SecretField(label: Int, value: String?, hasStored: Boolean, update: ((String?) -> String?) -> Unit) {
+    SavedPasswordField(
+        newPassword = value,
+        hasStored = hasStored,
+        update = update,
+        label = label,
+        savedHint = R.string.sync_secret_saved,
+        forgetLabel = R.string.sync_secret_forget,
+        forgottenHint = R.string.sync_secret_forgotten,
+    )
+}
+
+@Composable
+private fun Field(
+    label: Int,
+    value: String,
+    modifier: Modifier = Modifier.fillMaxWidth(),
+    placeholder: Int? = null,
+    supporting: Int? = null,
+    keyboard: KeyboardType = KeyboardType.Text,
+    onChange: (String) -> Unit,
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onChange,
+        label = { Text(stringResource(label)) },
+        placeholder = placeholder?.let { { Text(stringResource(it)) } },
+        supportingText = supporting?.let { { Text(stringResource(it)) } },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = keyboard, autoCorrectEnabled = false),
+        modifier = modifier,
+    )
+}

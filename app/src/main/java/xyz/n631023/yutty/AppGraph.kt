@@ -11,6 +11,7 @@ import xyz.n631023.yutty.core.Vault
 import xyz.n631023.yutty.data.AppSettings
 import xyz.n631023.yutty.data.HostRepository
 import xyz.n631023.yutty.data.Keychain
+import xyz.n631023.yutty.data.SyncRepository
 import xyz.n631023.yutty.data.VaultRepository
 import xyz.n631023.yutty.data.VaultKey
 import xyz.n631023.yutty.session.SessionRegistry
@@ -27,6 +28,7 @@ class AppGraph(context: Context, scope: CoroutineScope) {
     private val repository = VaultRepository(vault, scope)
     val hosts: HostRepository = repository
     val keychain: Keychain = repository
+    val sync = SyncRepository(vault, repository, scope)
     val sessions = SessionRegistry(context, core, vault, { settings.terminal.value }, scope)
 
     init {

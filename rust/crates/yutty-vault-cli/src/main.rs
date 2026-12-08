@@ -16,6 +16,10 @@
 //!   {"op":"snapshotMutations","payload":P}
 //!   {"op":"resolve","snapshot":P,"hostId":H}
 //!     → {"refused":"notFound|proxy|jumpHosts|<transport>"} or the resolved connection
+//!   {"op":"pull","state":S|null,"device":D,"file":"<sync file text>"|null,"password":P}
+//!     → {"outcome":"merged|noFile|oldFormat","changed":bool,"state":S}, or {"error",…}
+//!   {"op":"s3Authorization","method":M,"uri":U,"headers":[[k,v]…],"payloadHash":H,
+//!    "accessKeyId":A,"secret":K,"region":R,"amzDate":T} → the Authorization value
 //!   {"op":"hostEdit","snapshot":P,"input":{…},"newId":H,"now":T}
 //!     → the snapshot after Yutty's host editor saves `input`
 //! Each answer is {"ok":…} or {"error":"…","lineage":bool}.
@@ -205,6 +209,37 @@ fn crdt_op(r: &Value) -> Result<Value, CrdtError> {
             })
         }
         "hostEdit" => host_edit(r),
+        "pull" => {
+            use yutty_vault::sync::{self, PullOutcome, SyncError};
+            let file = r.get("file").and_then(Value::as_str);
+            let device = r.get("device").and_then(Value::as_str).ok_or_else(|| bad("device"))?;
+            let pw = r.get("password").and_then(Value::as_str).ok_or_else(|| bad("password"))?;
+            match sync::pull(&state("state")?, device, file.map(str::as_bytes), pw) {
+                Ok((s, o)) => {
+                    let (outcome, changed) = match o {
+                        PullOutcome::Merged { changed } => ("merged", changed),
+                        PullOutcome::NoFile => ("noFile", false),
+                        PullOutcome::OldFormat => ("oldFormat", false),
+                    };
+                    Ok(json!({"outcome": outcome, "changed": changed, "state": crdt::state_to_local_json(&s)}))
+                }
+                Err(SyncError::Lineage(e)) => Err(e),
+                Err(e) => Err(bad(&e.to_string())),
+            }
+        }
+        "s3Authorization" => {
+            let s = |k: &str| r.get(k).and_then(Value::as_str).ok_or_else(|| bad(k));
+            let headers: Vec<(String, String)> = r
+                .get("headers")
+                .and_then(Value::as_array)
+                .ok_or_else(|| bad("headers"))?
+                .iter()
+                .filter_map(|p| Some((p.get(0)?.as_str()?.to_string(), p.get(1)?.as_str()?.to_string())))
+                .collect();
+            Ok(json!(yutty_vault::s3::authorization(
+                s("method")?, s("uri")?, &headers, s("payloadHash")?, s("accessKeyId")?, s("secret")?, s("region")?, s("amzDate")?,
+            )))
+        }
         other => Err(bad(other)),
     }
 }

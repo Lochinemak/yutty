@@ -10,6 +10,7 @@ use std::time::Duration;
 use tokio::runtime::Runtime;
 
 mod ssh;
+mod sync;
 mod vault;
 pub use ssh::*;
 pub use vault::*;
@@ -63,6 +64,10 @@ pub enum FfiError {
     /// The local vault refused the operation (invalid edit, damaged replica).
     #[error("vault: {detail}")]
     Vault { detail: String },
+    /// Sync could not finish. `reason` is one of `config`, `credentials`,
+    /// `network`, `password`, `invalid`, `lineage`, `rollback`.
+    #[error("sync ({reason}): {detail}")]
+    Sync { reason: String, detail: String },
 }
 
 impl From<yutty_ssh::session::SshError> for FfiError {

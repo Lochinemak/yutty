@@ -20,3 +20,5 @@ import kotlinx.serialization.Serializable
 @Serializable data object ImportKeyRoute : NavKey
 
 @Serializable data class EditIdentityRoute(val id: String?) : NavKey
+
+@Serializable data object SyncRoute : NavKey

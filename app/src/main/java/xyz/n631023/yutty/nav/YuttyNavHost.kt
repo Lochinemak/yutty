@@ -29,6 +29,7 @@ import xyz.n631023.yutty.ui.keychain.ImportKeyScreen
 import xyz.n631023.yutty.ui.keychain.KeychainScreen
 import xyz.n631023.yutty.ui.settings.LicensesScreen
 import xyz.n631023.yutty.ui.settings.SettingsScreen
+import xyz.n631023.yutty.ui.sync.SyncScreen
 import xyz.n631023.yutty.ui.terminal.TerminalScreen
 
 @Composable
@@ -74,6 +75,7 @@ fun YuttyNavHost(graph: AppGraph) {
                             onEdit = { backStack.add(EditHostRoute(it)) },
                             onSettings = { backStack.add(SettingsRoute) },
                             onKeychain = { backStack.add(KeychainRoute) },
+                            onSyncSettings = { backStack.add(SyncRoute) },
                         )
                     }
                     entry<EditHostRoute> { key ->
@@ -93,6 +95,7 @@ fun YuttyNavHost(graph: AppGraph) {
                             onEditIdentity = { backStack.add(EditIdentityRoute(it)) },
                         )
                     }
+                    entry<SyncRoute> { SyncScreen(graph = graph, onBack = pop) }
                     entry<ImportKeyRoute> { ImportKeyScreen(graph = graph, onDone = pop) }
                     entry<EditIdentityRoute> { key ->
                         IdentityEditScreen(
@@ -114,6 +117,7 @@ fun YuttyNavHost(graph: AppGraph) {
                             graph = graph,
                             onBack = pop,
                             onDiagnostics = { backStack.add(DiagnosticsRoute) },
+                            onSync = { backStack.add(SyncRoute) },
                             onLicenses = { backStack.add(LicensesRoute) },
                         )
                     }

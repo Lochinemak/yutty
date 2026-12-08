@@ -74,6 +74,17 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalResources
+import xyz.n631023.yutty.core.PullResult
+import xyz.n631023.yutty.ui.sync.SyncMessage
+import xyz.n631023.yutty.ui.sync.messageFor
+import xyz.n631023.yutty.ui.sync.syncMessage
 import xyz.n631023.yutty.AppGraph
 import xyz.n631023.yutty.R
 import xyz.n631023.yutty.data.HostSummary
@@ -92,6 +103,22 @@ data class HostListState(
 )
 
 class HostListViewModel(private val graph: AppGraph) : ViewModel() {
+    val sync = graph.sync.state
+
+    /** Pull-to-refresh: a message to show, or `null` when there is nothing to say. */
+    suspend fun pull(): SyncMessage.Res? {
+        if (!graph.sync.state.value.configured) return SyncMessage.Res(R.string.sync_not_set_up)
+        return runCatching { graph.sync.sync() }.fold(
+            { r ->
+                when (r) {
+                    is PullResult.Merged, PullResult.Unchanged -> null
+                    else -> messageFor(r)
+                }
+            },
+            { it.syncMessage() },
+        )
+    }
+
     val query = MutableStateFlow("")
 
     val state: StateFlow<HostListState> = combine(graph.hosts.hosts, query) { hosts, q ->
@@ -125,6 +152,7 @@ fun HostListScreen(
     onEdit: (String?) -> Unit,
     onSettings: () -> Unit,
     onKeychain: () -> Unit,
+    onSyncSettings: () -> Unit,
     vm: HostListViewModel = viewModel { HostListViewModel(graph) },
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
@@ -137,6 +165,10 @@ fun HostListScreen(
     val context = LocalContext.current
     val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
     val unsupportedText = stringResource(R.string.hosts_unsupported)
+    val syncState by vm.sync.collectAsStateWithLifecycle()
+    val pullState = rememberPullToRefreshState()
+    var pulling by remember { mutableStateOf(false) }
+    val resources = LocalResources.current
 
     val connect: (HostSummary) -> Unit = { host ->
         if (!host.supported) {
@@ -178,51 +210,79 @@ fun HostListScreen(
         },
         snackbarHost = { SnackbarHost(snackbar) },
     ) { padding ->
-        LazyColumn(
-            state = listState,
-            contentPadding = PaddingValues(
-                top = padding.calculateTopPadding(),
-                bottom = padding.calculateBottomPadding() + 88.dp,
-            ),
+        PullToRefreshBox(
+            isRefreshing = syncState.running && pulling,
+            onRefresh = {
+                pulling = true
+                scope.launch {
+                    val msg = vm.pull()
+                    pulling = false
+                    when {
+                        msg == null -> {}
+                        msg.id == R.string.sync_not_set_up -> {
+                            val r = snackbar.showSnackbar(resources.getString(msg.id), actionLabel = resources.getString(R.string.sync_set_up))
+                            if (r == SnackbarResult.ActionPerformed) onSyncSettings()
+                        }
+                        else -> snackbar.showSnackbar(resources.getString(msg.id, msg.arg.orEmpty()))
+                    }
+                }
+            },
+            state = pullState,
+            indicator = {
+                PullToRefreshDefaults.Indicator(
+                    state = pullState,
+                    isRefreshing = syncState.running && pulling,
+                    modifier = Modifier.align(Alignment.TopCenter).padding(top = padding.calculateTopPadding()),
+                )
+            },
             modifier = Modifier.fillMaxSize(),
         ) {
-            item(key = "search", contentType = "search") {
-                OutlinedTextField(
-                    value = query,
-                    onValueChange = { vm.query.value = it },
-                    placeholder = { Text(stringResource(R.string.hosts_search)) },
-                    leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-                    singleLine = true,
-                    shape = RoundedCornerShape(28.dp),
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-                )
-            }
-            if (sessions.isNotEmpty()) {
-                item(key = "sessions", contentType = "sessions") {
-                    SessionStrip(sessions, onOpen = onOpenSession)
-                }
-            }
-            if (state.loaded && state.total == 0) {
-                item(key = "empty", contentType = "empty") { EmptyHosts() }
-            }
-            state.sections.forEach { section ->
-                item(key = "g:${section.title}", contentType = "header") {
-                    Text(
-                        text = section.title ?: stringResource(R.string.hosts_ungrouped),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier
-                            .animateItem()
-                            .padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 4.dp),
+            LazyColumn(
+                state = listState,
+                contentPadding = PaddingValues(
+                    top = padding.calculateTopPadding(),
+                    bottom = padding.calculateBottomPadding() + 88.dp,
+                ),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                item(key = "search", contentType = "search") {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { vm.query.value = it },
+                        placeholder = { Text(stringResource(R.string.hosts_search)) },
+                        leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(28.dp),
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
                     )
                 }
-                items(section.hosts, key = { it.id }, contentType = { "host" }) { host ->
-                    HostRow(
-                        host = host,
-                        onClick = { connect(host) },
-                        onEdit = { onEdit(host.id) },
-                        modifier = Modifier.animateItem(),
-                    )
+                if (sessions.isNotEmpty()) {
+                    item(key = "sessions", contentType = "sessions") {
+                        SessionStrip(sessions, onOpen = onOpenSession)
+                    }
+                }
+                if (state.loaded && state.total == 0) {
+                    item(key = "empty", contentType = "empty") { EmptyHosts() }
+                }
+                state.sections.forEach { section ->
+                    item(key = "g:${section.title}", contentType = "header") {
+                        Text(
+                            text = section.title ?: stringResource(R.string.hosts_ungrouped),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .animateItem()
+                                .padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 4.dp),
+                        )
+                    }
+                    items(section.hosts, key = { it.id }, contentType = { "host" }) { host ->
+                        HostRow(
+                            host = host,
+                            onClick = { connect(host) },
+                            onEdit = { onEdit(host.id) },
+                            modifier = Modifier.animateItem(),
+                        )
+                    }
                 }
             }
         }

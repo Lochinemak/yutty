@@ -2628,6 +2628,7 @@ dependencies = [
  "aes-gcm",
  "base64",
  "getrandom",
+ "hmac",
  "pbkdf2",
  "proptest",
  "serde",

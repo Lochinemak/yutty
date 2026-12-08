@@ -76,6 +76,9 @@ class VaultRepository(private val vault: CompletableDeferred<Vault>, scope: Coro
         }
     }
 
+    /** Rebuilds every list after a change made outside this class (a sync pull). */
+    suspend fun reload() = withContext(Dispatchers.IO) { refresh(vault.await()) }
+
     private suspend fun <T> write(block: (Vault) -> T): T = withContext(Dispatchers.IO) {
         val v = vault.await()
         try {
