@@ -1,0 +1,15 @@
+[package]
+name = "yutty-vault-cli"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Dev tool: reads and writes sync files with yutty-vault, for conformance tests against the desktop."
+
+[[bin]]
+name = "yutty-vault-cli"
+path = "src/main.rs"
+
+[dependencies]
+yutty-vault = { path = "../yutty-vault" }
+serde_json = "1.0"

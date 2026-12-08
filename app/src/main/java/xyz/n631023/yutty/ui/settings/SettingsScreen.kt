@@ -1,0 +1,237 @@
+package xyz.n631023.yutty.ui.settings
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import xyz.n631023.yutty.AppGraph
+import xyz.n631023.yutty.BuildConfig
+import xyz.n631023.yutty.R
+import xyz.n631023.yutty.core.KnownHostRecord
+
+@Immutable
+data class KnownHostsState(val loaded: Boolean = false, val items: List<KnownHostRecord> = emptyList())
+
+class SettingsViewModel(private val graph: AppGraph) : ViewModel() {
+    val terminal = graph.settings.terminal
+    private val _known = MutableStateFlow(KnownHostsState())
+    val known = _known.asStateFlow()
+
+    init {
+        reload()
+    }
+
+    private fun reload() {
+        viewModelScope.launch {
+            val core = graph.core.await()
+            val list = withContext(Dispatchers.IO) { core.knownHosts() }
+            _known.value = KnownHostsState(true, list.sortedBy { it.host.lowercase() })
+        }
+    }
+
+    fun forget(h: KnownHostRecord) {
+        viewModelScope.launch {
+            val core = graph.core.await()
+            withContext(Dispatchers.IO) { core.forgetKnownHost(h.host, h.port) }
+            reload()
+        }
+    }
+
+    fun setFontSize(v: Float) = graph.settings.update { it.copy(fontSizeSp = v) }
+    fun setKeepalive(secs: Int) = graph.settings.update { it.copy(keepaliveSecs = secs) }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsScreen(
+    graph: AppGraph,
+    onBack: () -> Unit,
+    onDiagnostics: () -> Unit,
+    onLicenses: () -> Unit,
+    vm: SettingsViewModel = viewModel { SettingsViewModel(graph) },
+) {
+    val prefs by vm.terminal.collectAsStateWithLifecycle()
+    val known by vm.known.collectAsStateWithLifecycle()
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(stringResource(R.string.settings_title)) },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.back))
+                    }
+                },
+            )
+        },
+    ) { padding ->
+        LazyColumn(contentPadding = padding, modifier = Modifier.fillMaxSize()) {
+            item(key = "font") {
+                Section(stringResource(R.string.settings_font)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Slider(
+                            value = prefs.fontSizeSp,
+                            onValueChange = { vm.setFontSize((it * 2).toInt() / 2f) },
+                            valueRange = 8f..22f,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text("%.1f".format(prefs.fontSizeSp), fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.padding(start = 12.dp))
+                    }
+                }
+            }
+            item(key = "keepalive") {
+                Section(stringResource(R.string.settings_keepalive)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(0, 15, 30, 60).forEach { secs ->
+                            FilterChip(
+                                selected = prefs.keepaliveSecs == secs,
+                                onClick = { vm.setKeepalive(secs) },
+                                label = { Text(if (secs == 0) stringResource(R.string.settings_keepalive_off) else "${secs}s") },
+                            )
+                        }
+                    }
+                }
+            }
+            item(key = "kh-title") {
+                Text(
+                    stringResource(R.string.settings_known_hosts),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(start = 20.dp, top = 20.dp, bottom = 4.dp),
+                )
+            }
+            if (known.loaded && known.items.isEmpty()) {
+                item(key = "kh-empty") {
+                    Text(
+                        stringResource(R.string.settings_known_hosts_empty),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                    )
+                }
+            }
+            items(known.items, key = { "kh:${it.host}:${it.port}:${it.fingerprint}" }) { h ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.animateItem().fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(if (h.port.toInt() == 22) h.host else "${h.host}:${h.port}", style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            "${h.algorithm} ${h.fingerprint}",
+                            fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                        )
+                    }
+                    TextButton(onClick = { vm.forget(h) }) { Text(stringResource(R.string.settings_forget)) }
+                }
+            }
+            item(key = "divider") { HorizontalDivider(Modifier.padding(top = 16.dp)) }
+            item(key = "diag") { Link(stringResource(R.string.settings_diagnostics), onDiagnostics) }
+            item(key = "licenses") { Link(stringResource(R.string.settings_licenses), onLicenses) }
+            item(key = "version") {
+                Text(
+                    stringResource(R.string.settings_version, BuildConfig.VERSION_NAME),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(20.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun Section(title: String, content: @Composable () -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp)) {
+        Text(title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+        content()
+    }
+}
+
+@Composable
+private fun Link(text: String, onClick: () -> Unit) {
+    Text(
+        text,
+        style = MaterialTheme.typography.bodyLarge,
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 20.dp, vertical = 16.dp),
+    )
+}
+
+private val licenses = listOf(
+    "ConnectBot termlib" to "Apache-2.0",
+    "libvterm" to "MIT",
+    "russh" to "Apache-2.0",
+    "Tokio" to "MIT",
+    "RustCrypto (aes-gcm, pbkdf2, sha2, hmac)" to "MIT / Apache-2.0",
+    "aws-lc-rs" to "ISC / Apache-2.0",
+    "serde, serde_json" to "MIT / Apache-2.0",
+    "UniFFI" to "MPL-2.0",
+    "JNA" to "Apache-2.0 / LGPL-2.1",
+    "Jetpack Compose, AndroidX" to "Apache-2.0",
+    "Kotlin, kotlinx.coroutines, kotlinx.serialization" to "Apache-2.0",
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun LicensesScreen(onBack: () -> Unit) {
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(stringResource(R.string.settings_licenses)) },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.back))
+                    }
+                },
+            )
+        },
+    ) { padding ->
+        LazyColumn(contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = 24.dp)) {
+            items(licenses, key = { it.first }) { (name, license) ->
+                Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp)) {
+                    Text(name, style = MaterialTheme.typography.bodyLarge)
+                    Text(license, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+    }
+}

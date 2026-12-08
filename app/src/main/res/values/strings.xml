@@ -1,0 +1,148 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Yutty</string>
+    <string name="channel_sessions">Active sessions</string>
+    <plurals name="sessions_active">
+        <item quantity="one">%d session connected</item>
+        <item quantity="other">%d sessions connected</item>
+    </plurals>
+
+    <string name="hosts_title">Hosts</string>
+    <string name="hosts_search">Search hosts</string>
+    <string name="hosts_empty">No hosts yet</string>
+    <string name="hosts_empty_hint">Add one, or sync your Netcatty vault later.</string>
+    <string name="hosts_add">Add host</string>
+    <string name="hosts_ungrouped">Ungrouped</string>
+    <string name="hosts_unsupported">%1$s hosts can\'t be opened on Android yet</string>
+    <string name="sessions_title">Sessions</string>
+
+    <string name="edit_new">New host</string>
+    <string name="edit_title">Edit host</string>
+    <string name="edit_label">Label</string>
+    <string name="edit_hostname">Hostname</string>
+    <string name="edit_port">Port</string>
+    <string name="edit_username">Username</string>
+    <string name="edit_group">Group</string>
+    <string name="edit_auth">Authentication</string>
+    <string name="edit_auth_auto">Auto</string>
+    <string name="edit_auth_password">Password</string>
+    <string name="edit_auth_key">Key</string>
+    <string name="edit_password">Saved password</string>
+    <string name="edit_password_saved">A password is saved. Type a new one to replace it.</string>
+    <string name="edit_password_forget">Forget saved password</string>
+    <string name="edit_password_forgotten">The saved password will be removed when you save.</string>
+    <string name="edit_save">Save</string>
+    <string name="edit_delete">Delete</string>
+    <string name="edit_hostname_required">Hostname is required</string>
+    <string name="edit_port_invalid">Port must be 1–65535</string>
+    <string name="edit_auth_identity">Identity</string>
+    <string name="edit_key">Key</string>
+    <string name="edit_key_pick">Choose a key</string>
+    <string name="edit_key_import">Import a key…</string>
+    <string name="edit_key_required">Choose a key</string>
+    <string name="edit_key_file_paths">Uses key files on the desktop. Choose a saved key to sign in from here.</string>
+    <string name="edit_identity">Identity</string>
+    <string name="edit_identity_pick">Choose an identity</string>
+    <string name="edit_identity_new">New identity…</string>
+    <string name="edit_identity_required">Choose an identity</string>
+    <string name="edit_identity_username">Username comes from the identity</string>
+
+    <string name="keychain_title">Keychain</string>
+    <string name="keychain_keys">Keys</string>
+    <string name="keychain_identities">Identities</string>
+    <string name="keychain_keys_empty">No keys yet</string>
+    <string name="keychain_keys_empty_hint">Import an OpenSSH, PEM or PuTTY private key.</string>
+    <string name="keychain_identities_empty">No identities yet</string>
+    <string name="keychain_identities_empty_hint">An identity is a username with a password or key that several hosts can share.</string>
+    <string name="keychain_import">Import key</string>
+    <string name="keychain_new_identity">New identity</string>
+    <string name="keychain_elsewhere">Saved on another device</string>
+    <string name="keychain_passphrase_saved">Passphrase saved</string>
+    <plurals name="keychain_used_by">
+        <item quantity="one">Used by %d</item>
+        <item quantity="other">Used by %d</item>
+    </plurals>
+    <string name="keychain_rename">Rename</string>
+    <string name="keychain_copy_public">Copy public key</string>
+    <string name="keychain_copied">Public key copied</string>
+    <string name="keychain_delete_in_use">In use: change the hosts and identities that use it first.</string>
+    <string name="keychain_delete_confirm">Delete “%1$s”? Other devices lose it at the next sync.</string>
+    <string name="keychain_method_password">Password</string>
+    <string name="keychain_method_key">Key</string>
+    <string name="keychain_method_certificate">Certificate</string>
+
+    <string name="import_title">Import key</string>
+    <string name="import_label">Name</string>
+    <string name="import_key">Private key</string>
+    <string name="import_key_hint">Paste the key, or choose a file</string>
+    <string name="import_file">Choose file</string>
+    <string name="import_file_too_large">That file is too large to be a private key</string>
+    <string name="import_file_unreadable">Could not read that file</string>
+    <string name="import_passphrase">Passphrase</string>
+    <string name="import_save_passphrase">Save passphrase</string>
+    <string name="import_save_passphrase_hint">Otherwise you are asked for it on each connection.</string>
+    <string name="import_needs_passphrase">This key is protected by a passphrase</string>
+    <string name="import_wrong_passphrase">Wrong passphrase</string>
+    <string name="import_invalid">Not a private key Yutty can read</string>
+    <string name="import_checking">Checking…</string>
+    <string name="import_save">Import</string>
+    <string name="import_reused">This key was already saved</string>
+
+    <string name="identity_new">New identity</string>
+    <string name="identity_title">Edit identity</string>
+    <string name="identity_label">Name</string>
+    <string name="identity_username">Username</string>
+    <string name="identity_username_required">Username is required</string>
+
+    <string name="stage_connecting">Connecting…</string>
+    <string name="stage_handshake">Verifying server…</string>
+    <string name="stage_authenticating">Authenticating…</string>
+    <string name="stage_opening">Opening shell…</string>
+    <string name="ended_exited">Session ended (exit %1$s)</string>
+    <string name="ended_disconnected">Disconnected</string>
+    <string name="ended_cancelled">Cancelled</string>
+    <string name="ended_host_key">Host key rejected</string>
+    <string name="ended_auth">Authentication failed</string>
+    <string name="ended_timeout">Timed out</string>
+    <string name="ended_network">Could not connect: %1$s</string>
+    <string name="ended_error">Error: %1$s</string>
+    <string name="reconnect">Reconnect</string>
+    <string name="close">Close</string>
+    <string name="cancel">Cancel</string>
+    <string name="ok">OK</string>
+
+    <string name="hostkey_new_title">Trust this server?</string>
+    <string name="hostkey_new_body">First connection to %1$s. Check that the fingerprint matches the server\'s key.</string>
+    <string name="hostkey_changed_title">Server key changed!</string>
+    <string name="hostkey_changed_body">%1$s now presents a different key. This happens after a reinstall — or when someone is intercepting the connection.</string>
+    <string name="hostkey_previous">Previously trusted</string>
+    <string name="hostkey_trust">Trust</string>
+    <string name="hostkey_trust_anyway">Trust new key</string>
+    <string name="secret_password">Password for %1$s</string>
+    <string name="secret_passphrase">Key passphrase</string>
+    <string name="ki_title">Additional verification</string>
+
+    <string name="settings_title">Settings</string>
+    <string name="settings_font">Terminal font size</string>
+    <string name="settings_keepalive">Keepalive interval</string>
+    <string name="settings_keepalive_off">Off</string>
+    <string name="settings_known_hosts">Trusted servers</string>
+    <string name="settings_known_hosts_empty">No trusted servers yet</string>
+    <string name="settings_forget">Forget</string>
+    <string name="settings_diagnostics">Diagnostics</string>
+    <string name="settings_licenses">Open-source licenses</string>
+    <string name="settings_version">Version %1$s</string>
+
+    <string name="back">Back</string>
+    <string name="keyboard">Keyboard</string>
+
+    <string name="diag_title">Diagnostics</string>
+    <string name="diag_core">Native core</string>
+    <string name="diag_run_async">Run async checks</string>
+    <string name="diag_probe">Probe host key</string>
+    <string name="diag_host">Host</string>
+    <string name="diag_port">Port</string>
+    <string name="diag_terminal">Terminal demo</string>
+    <string name="term_flood">Flood</string>
+    <string name="term_clear">Clear</string>
+</resources>

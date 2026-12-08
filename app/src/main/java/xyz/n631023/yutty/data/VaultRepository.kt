@@ -1,0 +1,236 @@
+package xyz.n631023.yutty.data
+
+import android.util.Log
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import xyz.n631023.yutty.core.CredentialChoice
+import xyz.n631023.yutty.core.HostInput
+import xyz.n631023.yutty.core.HostRecord
+import xyz.n631023.yutty.core.IdentityInput
+import xyz.n631023.yutty.core.KeyCheck
+import xyz.n631023.yutty.core.KeyImport
+import xyz.n631023.yutty.core.PasswordChange
+import xyz.n631023.yutty.core.Vault
+import xyz.n631023.yutty.core.inspectPrivateKey
+
+/**
+ * Hosts, keys and identities backed by the Rust vault replica. Every call
+ * into the vault runs on the IO dispatcher; after any write all three lists
+ * are rebuilt there (a host edit changes a key's use count, and so on) and
+ * published as immutable snapshots.
+ */
+class VaultRepository(private val vault: CompletableDeferred<Vault>, scope: CoroutineScope) : HostRepository, Keychain {
+    private val hostState = MutableStateFlow<List<HostSummary>>(emptyList())
+    private val keyState = MutableStateFlow<List<KeySummary>>(emptyList())
+    private val identityState = MutableStateFlow<List<IdentitySummary>>(emptyList())
+    override val hosts: StateFlow<List<HostSummary>> = hostState.asStateFlow()
+    override val keys: StateFlow<List<KeySummary>> = keyState.asStateFlow()
+    override val identities: StateFlow<List<IdentitySummary>> = identityState.asStateFlow()
+
+    init {
+        scope.launch(Dispatchers.IO) {
+            try {
+                refresh(vault.await())
+            } catch (e: Exception) {
+                // A replica that cannot be opened stays closed: nothing is
+                // overwritten. Surfacing this in the UI comes with sync.
+                Log.e("YuttyVault", "vault unavailable: ${e.javaClass.simpleName}")
+            }
+        }
+    }
+
+    private fun refresh(v: Vault) {
+        hostState.value = v.hosts().map { it.toSummary() }
+        keyState.value = v.keys().map {
+            KeySummary(
+                id = it.id,
+                label = it.label,
+                type = it.keyType,
+                size = it.keySize?.toInt(),
+                publicKey = it.publicKey,
+                fingerprint = it.fingerprint,
+                usable = it.usable,
+                elsewhere = it.elsewhere,
+                hasPassphrase = it.hasPassphrase,
+                isCertificate = it.hasCertificate || it.category == "certificate",
+                usedBy = it.usedBy.toInt(),
+            )
+        }
+        identityState.value = v.identities().map {
+            IdentitySummary(
+                id = it.id,
+                label = it.label,
+                username = it.username,
+                method = it.authMethod,
+                keyId = it.keyId,
+                hasPassword = it.hasPassword,
+                passwordElsewhere = it.passwordElsewhere,
+                usedBy = it.usedBy.toInt(),
+            )
+        }
+    }
+
+    private suspend fun <T> write(block: (Vault) -> T): T = withContext(Dispatchers.IO) {
+        val v = vault.await()
+        try {
+            block(v)
+        } finally {
+            refresh(v)
+        }
+    }
+
+    // ---------------------------------------------------------------- hosts
+
+    override suspend fun draft(id: String): HostDraft? = withContext(Dispatchers.IO) {
+        vault.await().hosts().firstOrNull { it.id == id }?.let {
+            HostDraft(
+                id = it.id,
+                label = it.label,
+                hostname = it.hostname,
+                port = it.port.toString(),
+                username = it.username,
+                group = it.group.orEmpty(),
+                authMode = if (it.identityId != null) AuthMode.Identity else authMode(it.authMethod),
+                hasStoredPassword = it.hasPassword,
+                keyId = it.keyId,
+                identityId = it.identityId,
+            )
+        }
+    }
+
+    override suspend fun save(original: HostDraft, edited: HostDraft): String = write { v ->
+        val existing = edited.id?.let { id -> v.hosts().firstOrNull { it.id == id } }
+        val unchanged = existing != null && edited.credential == original.credential
+        v.saveHost(
+            HostInput(
+                id = edited.id,
+                label = edited.label.trim(),
+                hostname = edited.hostname.trim(),
+                port = (edited.port.toIntOrNull() ?: 22).toUShort(),
+                username = edited.username.trim(),
+                group = edited.group.trim().ifBlank { null },
+                // Keep a desktop-only method ("certificate") unless the user
+                // picked another way to sign in.
+                authMethod = if (unchanged && existing != null) existing.authMethod else edited.authMode.wire,
+                password = passwordChange(edited.newPassword),
+                credential = when {
+                    unchanged -> CredentialChoice.Keep
+                    edited.authMode == AuthMode.Identity && edited.identityId != null ->
+                        CredentialChoice.Identity(edited.identityId)
+                    edited.authMode == AuthMode.Key && edited.keyId != null -> CredentialChoice.Key(edited.keyId)
+                    else -> CredentialChoice.Manual
+                },
+            ),
+        )
+    }
+
+    override suspend fun delete(id: String) = write { it.deleteHost(id) }
+
+    // ------------------------------------------------------------- keychain
+
+    override suspend fun check(privateKey: String, passphrase: String?): KeyStatus =
+        if (privateKey.isBlank()) {
+            KeyStatus.Empty
+        } else {
+            withContext(Dispatchers.Default) {
+                when (val r = inspectPrivateKey(privateKey, passphrase?.ifEmpty { null })) {
+                    is KeyCheck.Valid -> KeyStatus.Valid(
+                        type = r.info.keySize?.let { "${r.info.keyType} $it" } ?: r.info.keyType,
+                        fingerprint = r.info.fingerprint,
+                        comment = r.info.comment,
+                        encrypted = r.info.encrypted,
+                    )
+                    KeyCheck.NeedsPassphrase -> KeyStatus.NeedsPassphrase
+                    KeyCheck.WrongPassphrase -> KeyStatus.WrongPassphrase
+                    is KeyCheck.Invalid -> KeyStatus.Invalid(r.detail)
+                }
+            }
+        }
+
+    override suspend fun import(label: String, privateKey: String, passphrase: String?, savePassphrase: Boolean) = write { v ->
+        val r = v.importKey(KeyImport(label.trim(), privateKey, passphrase?.ifEmpty { null }, savePassphrase))
+        r.id to r.reused
+    }
+
+    override suspend fun renameKey(id: String, label: String) = write { it.renameKey(id, label.trim()) }
+
+    override suspend fun deleteKey(id: String) = write { it.deleteKey(id) }
+
+    override suspend fun identityDraft(id: String): IdentityDraft? = withContext(Dispatchers.IO) {
+        vault.await().identities().firstOrNull { it.id == id }?.let {
+            IdentityDraft(
+                id = it.id,
+                label = it.label,
+                username = it.username,
+                useKey = it.authMethod != "password",
+                keyId = it.keyId,
+                hasStoredPassword = it.hasPassword,
+                usedBy = it.usedBy.toInt(),
+            )
+        }
+    }
+
+    override suspend fun saveIdentity(draft: IdentityDraft): String = write { v ->
+        val existing = draft.id?.let { id -> v.identities().firstOrNull { it.id == id } }
+        val method = when {
+            !draft.useKey -> "password"
+            // Keep "certificate" while the key stays the same.
+            existing != null && existing.authMethod == "certificate" && existing.keyId == draft.keyId -> "certificate"
+            else -> "key"
+        }
+        v.saveIdentity(
+            IdentityInput(
+                id = draft.id,
+                label = draft.label.trim(),
+                username = draft.username.trim(),
+                authMethod = method,
+                keyId = draft.keyId.takeIf { draft.useKey },
+                password = passwordChange(draft.newPassword),
+            ),
+        )
+    }
+
+    override suspend fun deleteIdentity(id: String) = write { it.deleteIdentity(id) }
+
+    private companion object {
+        val AuthMode.wire: String
+            get() = when (this) {
+                AuthMode.Auto -> "auto"
+                AuthMode.Password -> "password"
+                AuthMode.Key -> "key"
+                // Rust takes the method from the identity.
+                AuthMode.Identity -> "auto"
+            }
+
+        fun authMode(wire: String) = when (wire) {
+            "password" -> AuthMode.Password
+            "key", "certificate" -> AuthMode.Key
+            else -> AuthMode.Auto
+        }
+
+        fun passwordChange(p: String?) = when (p) {
+            null -> PasswordChange.Keep
+            "" -> PasswordChange.Clear
+            else -> PasswordChange.Set(p)
+        }
+
+        fun HostRecord.toSummary() = HostSummary(
+            id = id,
+            label = label,
+            hostname = hostname,
+            port = port.toInt(),
+            username = username,
+            group = group,
+            protocol = protocol,
+            authMode = if (identityId != null) AuthMode.Identity else authMode(authMethod),
+            hasPassword = hasPassword,
+            hasKey = hasKey,
+        )
+    }
+}

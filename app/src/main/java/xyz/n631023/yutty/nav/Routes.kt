@@ -1,0 +1,22 @@
+package xyz.n631023.yutty.nav
+
+import androidx.navigation3.runtime.NavKey
+import kotlinx.serialization.Serializable
+
+@Serializable data object HostsRoute : NavKey
+
+@Serializable data class EditHostRoute(val id: String?) : NavKey
+
+@Serializable data class TerminalRoute(val sessionId: String) : NavKey
+
+@Serializable data object SettingsRoute : NavKey
+
+@Serializable data object DiagnosticsRoute : NavKey
+
+@Serializable data object LicensesRoute : NavKey
+
+@Serializable data object KeychainRoute : NavKey
+
+@Serializable data object ImportKeyRoute : NavKey
+
+@Serializable data class EditIdentityRoute(val id: String?) : NavKey

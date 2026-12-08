@@ -1,0 +1,10 @@
+{
+  "name": "yutty-conformance",
+  "private": true,
+  "type": "module",
+  "description": "Dev-only harness that runs a local Netcatty checkout as the sync-format oracle. Netcatty's code is executed here, never copied into Yutty.",
+  "scripts": {
+    "test": "node --import \"$NETCATTY_DIR/node_modules/tsx/dist/esm/index.mjs\" --test --test-concurrency=1 '*.test.ts'",
+    "spike": "node --import \"$NETCATTY_DIR/node_modules/tsx/dist/esm/index.mjs\" spike.ts"
+  }
+}

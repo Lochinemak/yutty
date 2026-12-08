@@ -1,0 +1,25 @@
+[package]
+name = "yutty-ffi"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "yutty_ffi"
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+yutty-ssh.workspace = true
+yutty-vault.workspace = true
+uniffi.workspace = true
+async-trait.workspace = true
+thiserror.workspace = true
+zeroize = "1.9"
+serde_json = "1.0"
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros"] }
+russh.workspace = true
+rand = { version = "0.10", features = ["thread_rng"] }

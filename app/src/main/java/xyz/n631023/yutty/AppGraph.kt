@@ -1,0 +1,63 @@
+package xyz.n631023.yutty
+
+import android.content.Context
+import java.io.File
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import xyz.n631023.yutty.core.Core
+import xyz.n631023.yutty.core.Vault
+import xyz.n631023.yutty.data.AppSettings
+import xyz.n631023.yutty.data.HostRepository
+import xyz.n631023.yutty.data.Keychain
+import xyz.n631023.yutty.data.VaultRepository
+import xyz.n631023.yutty.data.VaultKey
+import xyz.n631023.yutty.session.SessionRegistry
+
+/** Hand-written dependency container: one per process. */
+class AppGraph(context: Context, scope: CoroutineScope) {
+    /** Created on an IO thread: constructing it loads the native library and reads files. */
+    val core = CompletableDeferred<Core>()
+
+    /** The local vault replica; opened on an IO thread (Keystore, file I/O). */
+    val vault = CompletableDeferred<Vault>()
+
+    val settings = AppSettings(context, scope)
+    private val repository = VaultRepository(vault, scope)
+    val hosts: HostRepository = repository
+    val keychain: Keychain = repository
+    val sessions = SessionRegistry(context, core, vault, { settings.terminal.value }, scope)
+
+    init {
+        val app = context.applicationContext
+        scope.launch(Dispatchers.IO) {
+            runCatching { Core(app.filesDir.absolutePath) }
+                .onSuccess { core.complete(it) }
+                .onFailure { core.completeExceptionally(it) }
+        }
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val key = VaultKey.dataKey(app)
+                try {
+                    Vault.open(File(app.filesDir, "vault.bin").absolutePath, key, VaultKey.installId(app))
+                } finally {
+                    key.fill(0)
+                }
+            }
+                .onSuccess { vault.complete(it) }
+                .onFailure { vault.completeExceptionally(it) }
+        }
+        // termlib's Terminal.kt initialises an slf4j logger in its static
+        // initialiser, which scans the class path (~90 ms of disk reads).
+        // Doing it here keeps that off the main thread and out of the
+        // host-to-terminal transition.
+        scope.launch(Dispatchers.Default) {
+            try {
+                Class.forName("org.connectbot.terminal.TerminalKt", true, app.classLoader)
+            } catch (_: ReflectiveOperationException) {
+                // Renamed by R8 or gone: the first terminal just loads it.
+            }
+        }
+    }
+}

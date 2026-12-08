@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[workspace.dependencies]
+yutty-ssh = { path = "crates/yutty-ssh" }
+yutty-vault = { path = "crates/yutty-vault" }
+uniffi = "0.33"
+async-trait = "0.1"
+thiserror = "2"
+tokio = { version = "1.54", default-features = false }
+russh = "0.66.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+
+# PBKDF2 runs 600k rounds per sync file; keep the hash fast in debug and tests.
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.hmac]
+opt-level = 3
+[profile.dev.package.pbkdf2]
+opt-level = 3
+[profile.dev.package.yutty-vault]
+opt-level = 1

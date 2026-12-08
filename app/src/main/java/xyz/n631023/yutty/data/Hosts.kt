@@ -1,0 +1,70 @@
+package xyz.n631023.yutty.data
+
+import androidx.compose.runtime.Immutable
+import kotlinx.coroutines.flow.StateFlow
+
+/** How a host signs in, as the editor shows it. */
+enum class AuthMode { Auto, Password, Key, Identity }
+
+/** What lists and the connect path need. Never carries secrets. */
+@Immutable
+data class HostSummary(
+    val id: String,
+    val label: String,
+    val hostname: String,
+    val port: Int,
+    val username: String,
+    val group: String?,
+    /** `ssh` or another desktop protocol Yutty cannot open (telnet, rdp, …). */
+    val protocol: String,
+    val authMode: AuthMode,
+    val hasPassword: Boolean,
+    val hasKey: Boolean,
+) {
+    val supported: Boolean get() = protocol == "ssh"
+    val title: String get() = label.ifBlank { hostname }
+    val address: String
+        get() = buildString {
+            if (username.isNotBlank()) append(username).append('@')
+            append(hostname)
+            if (port != 22) append(':').append(port)
+        }
+}
+
+/**
+ * An edit in progress. Only fields the user touched are written back, so a
+ * field another device changed meanwhile is not overwritten.
+ */
+@Immutable
+data class HostDraft(
+    val id: String?,
+    val label: String = "",
+    val hostname: String = "",
+    val port: String = "22",
+    val username: String = "",
+    val group: String = "",
+    val authMode: AuthMode = AuthMode.Auto,
+    /** `null` keeps the stored password; empty clears it. */
+    val newPassword: String? = null,
+    val hasStoredPassword: Boolean = false,
+    /** The saved key, for [AuthMode.Key]. */
+    val keyId: String? = null,
+    /** The saved identity, for [AuthMode.Identity]. */
+    val identityId: String? = null,
+) {
+    /** The sign-in choice, compared with the original to tell "unchanged". */
+    val credential: Triple<AuthMode, String?, String?>
+        get() = Triple(
+            authMode,
+            keyId.takeIf { authMode == AuthMode.Key },
+            identityId.takeIf { authMode == AuthMode.Identity },
+        )
+}
+
+interface HostRepository {
+    val hosts: StateFlow<List<HostSummary>>
+    suspend fun draft(id: String): HostDraft?
+    /** Writes only the fields that differ from [original]. Returns the host id. */
+    suspend fun save(original: HostDraft, edited: HostDraft): String
+    suspend fun delete(id: String)
+}

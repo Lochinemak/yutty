@@ -1,0 +1,145 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="channel_sessions">活动会话</string>
+    <plurals name="sessions_active">
+        <item quantity="other">%d 个会话已连接</item>
+    </plurals>
+
+    <string name="hosts_title">主机</string>
+    <string name="hosts_search">搜索主机</string>
+    <string name="hosts_empty">还没有主机</string>
+    <string name="hosts_empty_hint">先添加一台，之后也可以同步 Netcatty 的保险库。</string>
+    <string name="hosts_add">添加主机</string>
+    <string name="hosts_ungrouped">未分组</string>
+    <string name="hosts_unsupported">Android 端暂不支持 %1$s 主机</string>
+    <string name="sessions_title">会话</string>
+
+    <string name="edit_new">新建主机</string>
+    <string name="edit_title">编辑主机</string>
+    <string name="edit_label">名称</string>
+    <string name="edit_hostname">主机地址</string>
+    <string name="edit_port">端口</string>
+    <string name="edit_username">用户名</string>
+    <string name="edit_group">分组</string>
+    <string name="edit_auth">认证方式</string>
+    <string name="edit_auth_auto">自动</string>
+    <string name="edit_auth_password">密码</string>
+    <string name="edit_auth_key">密钥</string>
+    <string name="edit_password">保存的密码</string>
+    <string name="edit_password_saved">已保存密码。输入新密码即可替换。</string>
+    <string name="edit_password_forget">忘记已保存的密码</string>
+    <string name="edit_password_forgotten">保存后将删除已保存的密码。</string>
+    <string name="edit_save">保存</string>
+    <string name="edit_delete">删除</string>
+    <string name="edit_hostname_required">请填写主机地址</string>
+    <string name="edit_port_invalid">端口须在 1–65535 之间</string>
+    <string name="edit_auth_identity">身份</string>
+    <string name="edit_key">密钥</string>
+    <string name="edit_key_pick">选择密钥</string>
+    <string name="edit_key_import">导入密钥…</string>
+    <string name="edit_key_required">请选择密钥</string>
+    <string name="edit_key_file_paths">使用的是桌面端的密钥文件。要在这里登录，请改选一把已保存的密钥。</string>
+    <string name="edit_identity">身份</string>
+    <string name="edit_identity_pick">选择身份</string>
+    <string name="edit_identity_new">新建身份…</string>
+    <string name="edit_identity_required">请选择身份</string>
+    <string name="edit_identity_username">用户名取自身份</string>
+
+    <string name="keychain_title">钥匙串</string>
+    <string name="keychain_keys">密钥</string>
+    <string name="keychain_identities">身份</string>
+    <string name="keychain_keys_empty">还没有密钥</string>
+    <string name="keychain_keys_empty_hint">可导入 OpenSSH、PEM 或 PuTTY 格式的私钥。</string>
+    <string name="keychain_identities_empty">还没有身份</string>
+    <string name="keychain_identities_empty_hint">身份就是一个用户名加密码或密钥，可供多台主机共用。</string>
+    <string name="keychain_import">导入密钥</string>
+    <string name="keychain_new_identity">新建身份</string>
+    <string name="keychain_elsewhere">保存在其他设备上</string>
+    <string name="keychain_passphrase_saved">已保存口令</string>
+    <plurals name="keychain_used_by">
+        <item quantity="other">%d 处在用</item>
+    </plurals>
+    <string name="keychain_rename">重命名</string>
+    <string name="keychain_copy_public">复制公钥</string>
+    <string name="keychain_copied">已复制公钥</string>
+    <string name="keychain_delete_in_use">正在使用中：请先修改用到它的主机和身份。</string>
+    <string name="keychain_delete_confirm">删除“%1$s”？其他设备下次同步时也会删除。</string>
+    <string name="keychain_method_password">密码</string>
+    <string name="keychain_method_key">密钥</string>
+    <string name="keychain_method_certificate">证书</string>
+
+    <string name="import_title">导入密钥</string>
+    <string name="import_label">名称</string>
+    <string name="import_key">私钥</string>
+    <string name="import_key_hint">粘贴私钥，或选择文件</string>
+    <string name="import_file">选择文件</string>
+    <string name="import_file_too_large">文件太大，不像是私钥</string>
+    <string name="import_file_unreadable">无法读取该文件</string>
+    <string name="import_passphrase">口令</string>
+    <string name="import_save_passphrase">保存口令</string>
+    <string name="import_save_passphrase_hint">不保存的话，每次连接时都会询问。</string>
+    <string name="import_needs_passphrase">这把密钥有口令保护</string>
+    <string name="import_wrong_passphrase">口令不正确</string>
+    <string name="import_invalid">无法识别为私钥</string>
+    <string name="import_checking">正在检查…</string>
+    <string name="import_save">导入</string>
+    <string name="import_reused">这把密钥已经保存过了</string>
+
+    <string name="identity_new">新建身份</string>
+    <string name="identity_title">编辑身份</string>
+    <string name="identity_label">名称</string>
+    <string name="identity_username">用户名</string>
+    <string name="identity_username_required">请填写用户名</string>
+
+    <string name="stage_connecting">正在连接…</string>
+    <string name="stage_handshake">正在验证服务器…</string>
+    <string name="stage_authenticating">正在认证…</string>
+    <string name="stage_opening">正在打开终端…</string>
+    <string name="ended_exited">会话已结束（退出码 %1$s）</string>
+    <string name="ended_disconnected">连接已断开</string>
+    <string name="ended_cancelled">已取消</string>
+    <string name="ended_host_key">已拒绝主机密钥</string>
+    <string name="ended_auth">认证失败</string>
+    <string name="ended_timeout">连接超时</string>
+    <string name="ended_network">无法连接：%1$s</string>
+    <string name="ended_error">出错：%1$s</string>
+    <string name="reconnect">重新连接</string>
+    <string name="close">关闭</string>
+    <string name="cancel">取消</string>
+    <string name="ok">确定</string>
+
+    <string name="hostkey_new_title">信任这台服务器？</string>
+    <string name="hostkey_new_body">首次连接 %1$s。请核对指纹与服务器的密钥一致。</string>
+    <string name="hostkey_changed_title">服务器密钥已变更！</string>
+    <string name="hostkey_changed_body">%1$s 现在提供的密钥与之前不同。重装系统后会出现这种情况，但也可能是有人在拦截连接。</string>
+    <string name="hostkey_previous">之前信任的指纹</string>
+    <string name="hostkey_trust">信任</string>
+    <string name="hostkey_trust_anyway">信任新密钥</string>
+    <string name="secret_password">%1$s 的密码</string>
+    <string name="secret_passphrase">私钥口令</string>
+    <string name="ki_title">附加验证</string>
+
+    <string name="settings_title">设置</string>
+    <string name="settings_font">终端字号</string>
+    <string name="settings_keepalive">保活间隔</string>
+    <string name="settings_keepalive_off">关闭</string>
+    <string name="settings_known_hosts">已信任的服务器</string>
+    <string name="settings_known_hosts_empty">还没有信任任何服务器</string>
+    <string name="settings_forget">移除</string>
+    <string name="settings_diagnostics">诊断</string>
+    <string name="settings_licenses">开源许可</string>
+    <string name="settings_version">版本 %1$s</string>
+
+    <string name="back">返回</string>
+    <string name="keyboard">键盘</string>
+
+    <string name="diag_title">诊断</string>
+    <string name="diag_core">原生核心</string>
+    <string name="diag_run_async">运行异步检查</string>
+    <string name="diag_probe">探测主机指纹</string>
+    <string name="diag_host">主机</string>
+    <string name="diag_port">端口</string>
+    <string name="diag_terminal">终端演示</string>
+    <string name="term_flood">洪泛输出</string>
+    <string name="term_clear">清屏</string>
+</resources>
