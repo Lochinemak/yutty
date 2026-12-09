@@ -73,6 +73,14 @@ pub fn absorb(expected: &State, device: &str, remote: &State) -> Result<State, S
     if seen > local {
         return Err(SyncError::RolledBack { local, remote: seen });
     }
+    // A restored replica that has written again: same counters, other
+    // writes. Our own dots must name the same registers on both sides.
+    let ours = |s: &State| s.dot_origins.get(device).cloned().unwrap_or_default();
+    let (l, r) = (ours(expected), ours(remote));
+    let n = l.len().min(r.len());
+    if l[..n] != r[..n] {
+        return Err(SyncError::RolledBack { local, remote: seen });
+    }
     merge_states(expected, remote).map_err(|e| if e.is_lineage_break() { SyncError::Lineage(e) } else { SyncError::Invalid(e) })
 }
 
@@ -130,6 +138,9 @@ pub struct UploadMeta<'a> {
 /// "unchanged", while a stale copy would delete its newer items.
 pub fn build_upload(expected: &State, password: &str, m: &UploadMeta) -> Result<Vec<u8>, SyncError> {
     let payload = build_payload(expected, m.now_ms, true).map_err(|e| SyncError::SelfCheck(e.to_string()))?;
+    if let Some(k) = ["aiSessions", "pluginSidecars", "syncMeta", "knownHosts"].iter().find(|k| payload.contains_key(**k)) {
+        return Err(SyncError::SelfCheck(format!("payload carries `{k}`, which lives outside the CRDT")));
+    }
     let plain = serde_json::to_vec(&Value::Object(payload)).map_err(|e| SyncError::SelfCheck(e.to_string()))?;
 
     // Read it back exactly as a peer would.
@@ -159,25 +170,130 @@ pub fn build_upload(expected: &State, password: &str, m: &UploadMeta) -> Result<
     Ok(bytes)
 }
 
+/// An entity an upload would delete for everyone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Deletion {
+    pub collection: String,
+    pub id: String,
+    /// What the user would recognise it by, when the entity has one.
+    pub label: Option<String>,
+}
+
 /// Entities present on the remote that the merged state no longer shows:
 /// the deletions an upload would publish. Callers gate bulk deletions on
 /// the user, since the desktop applies remote deletions without asking.
-pub fn deletions(remote: &State, expected: &State) -> Result<Vec<(String, String)>, CrdtError> {
+pub fn deletions(remote: &State, expected: &State) -> Result<Vec<Deletion>, CrdtError> {
     let before = crdt::materialize_payload(remote, 0)?;
     let after = crdt::materialize_payload(expected, 0)?;
     let mut out = Vec::new();
     for c in crdt::model::ENTITY_COLLECTIONS {
         let idm = crdt::model::identity_member(c);
-        let ids = |p: &Map<String, Value>| -> Vec<String> {
+        let items = |p: &Map<String, Value>| -> Vec<(String, Option<String>)> {
             p.get(c)
                 .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(|o| o.get(idm)?.as_str().map(String::from)).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|o| {
+                            let id = o.get(idm)?.as_str()?.to_string();
+                            let label = ["label", "name", "title"]
+                                .iter()
+                                .find_map(|k| o.get(*k)?.as_str().filter(|s| !s.trim().is_empty()))
+                                .map(String::from);
+                            Some((id, label))
+                        })
+                        .collect()
+                })
                 .unwrap_or_default()
         };
-        let kept = ids(&after);
-        out.extend(ids(&before).into_iter().filter(|id| !kept.contains(id)).map(|id| (c.to_string(), id)));
+        let kept: Vec<String> = items(&after).into_iter().map(|(id, _)| id).collect();
+        out.extend(
+            items(&before)
+                .into_iter()
+                .filter(|(id, _)| !kept.contains(id))
+                .map(|(id, label)| Deletion { collection: c.to_string(), id, label }),
+        );
     }
     Ok(out)
+}
+
+/// More deletions than this in one upload need the user's confirmation.
+pub const CONFIRM_DELETIONS_ABOVE: usize = 3;
+
+/// Names a set of deletions, so a confirmation covers exactly that set.
+pub fn deletions_token(list: &[Deletion]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut keys: Vec<String> = list.iter().map(|d| format!("{}\u{0}{}", d.collection, d.id)).collect();
+    keys.sort();
+    let mut h = Sha256::new();
+    for k in keys {
+        h.update((k.len() as u64).to_be_bytes());
+        h.update(k.as_bytes());
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// One round of a sync cycle with write-back, after the provider's file
+/// was downloaded and opened.
+#[derive(Debug)]
+pub enum Step {
+    /// The provider holds everything the replica has: nothing to upload.
+    /// After an upload, this is its verification.
+    InSync,
+    /// Replace the provider's file with these bytes.
+    Upload { bytes: Vec<u8>, deletions: Vec<Deletion> },
+    /// The upload would delete more than [`CONFIRM_DELETIONS_ABOVE`]
+    /// entities; ask the user, then call again with this token.
+    ConfirmDeletions { deletions: Vec<Deletion>, token: String },
+    /// No file: never created from here (the desktop owns the first file).
+    NoFile,
+    /// A schema-1 file: never overwritten from here.
+    OldFormat,
+}
+
+pub struct StepMeta<'a> {
+    pub device_name: Option<&'a str>,
+    pub app_version: &'a str,
+    pub now_ms: i64,
+    /// A token from an earlier [`Step::ConfirmDeletions`] the user accepted.
+    pub allowed_deletions: Option<&'a str>,
+}
+
+/// Merges the provider's state into the replica's and decides what to do.
+/// Returns the merged state to keep (the replica's own if nothing merged).
+/// Never uploads over a missing or schema-1 file; every error stops the
+/// cycle without uploading.
+pub fn step(expected: &State, device: &str, remote: &Remote, password: &str, m: &StepMeta) -> Result<(State, Step), SyncError> {
+    let (meta, state) = match remote {
+        Remote::Missing => return Ok((expected.clone(), Step::NoFile)),
+        Remote::V1 { .. } => return Ok((expected.clone(), Step::OldFormat)),
+        Remote::V2 { meta, state } => (meta, state),
+    };
+    let merged = absorb(expected, device, state)?;
+    if !needs_upload(remote, &merged) {
+        return Ok((merged, Step::InSync));
+    }
+    if !dominates(&merged.vector, &state.vector) {
+        return Err(SyncError::SelfCheck("merged state does not contain the remote".into()));
+    }
+    let gone = deletions(state, &merged).map_err(|e| SyncError::SelfCheck(e.to_string()))?;
+    if gone.len() > CONFIRM_DELETIONS_ABOVE {
+        let token = deletions_token(&gone);
+        if m.allowed_deletions != Some(token.as_str()) {
+            return Ok((merged, Step::ConfirmDeletions { deletions: gone, token }));
+        }
+    }
+    let bytes = build_upload(
+        &merged,
+        password,
+        &UploadMeta {
+            device_id: device,
+            device_name: m.device_name,
+            app_version: m.app_version,
+            previous_version: meta.version,
+            now_ms: m.now_ms,
+        },
+    )?;
+    Ok((merged, Step::Upload { bytes, deletions: gone }))
 }
 
 #[cfg(test)]
@@ -238,6 +354,10 @@ mod tests {
         let newer = apply_batch(&old, "yut", 2, &[set("x", json!(2))]).unwrap();
         // The remote has our counter 2; the restored replica only knows 1.
         assert!(matches!(absorb(&old, "yut", &newer), Err(SyncError::RolledBack { local: 1, remote: 2 })));
+        // The restored replica wrote again, further than the remote got.
+        let forked = apply_batch(&old, "yut", 3, &[set("z", json!(1)), set("w", json!(1))]).unwrap();
+        assert!(matches!(absorb(&forked, "yut", &newer), Err(SyncError::RolledBack { local: 3, remote: 2 })));
+        assert!(absorb(&newer, "yut", &old).is_ok());
     }
 
     #[test]
@@ -289,7 +409,8 @@ mod tests {
             Mutation::EntityUpsert { collection: "hosts".into(), entity_id: "h2".into(), value: Map::new(), position: None },
         ]).unwrap();
         let t = apply_batch(&s, "b", 2, &[Mutation::EntityDelete { collection: "hosts".into(), entity_id: "h1".into() }]).unwrap();
-        assert_eq!(deletions(&s, &t).unwrap(), vec![("hosts".to_string(), "h1".to_string())]);
+        let d = deletions(&s, &t).unwrap();
+        assert_eq!(d, vec![Deletion { collection: "hosts".into(), id: "h1".into(), label: None }]);
     }
 
     #[test]
@@ -311,5 +432,67 @@ mod tests {
         let file = upload(&rolled, "yut", 0);
         let behind = apply_batch(&State::default(), "yut", 1, &[set("x", json!(0))]).unwrap();
         assert!(matches!(pull(&behind, "yut", Some(&file), PW), Err(SyncError::RolledBack { .. })));
+    }
+
+    fn host(id: &str, label: &str) -> Mutation {
+        Mutation::EntityUpsert {
+            collection: "hosts".into(),
+            entity_id: id.into(),
+            value: json!({"label": label, "hostname": "h"}).as_object().unwrap().clone(),
+            position: None,
+        }
+    }
+
+    fn meta(allowed: Option<&str>) -> StepMeta<'_> {
+        StepMeta { device_name: Some("Phone"), app_version: "Yutty 0.1", now_ms: 50, allowed_deletions: allowed }
+    }
+
+    #[test]
+    fn step_uploads_only_what_the_remote_lacks() {
+        let desk = apply_batch(&State::default(), "desk", 10, &[host("d1", "D1")]).unwrap();
+        let file = upload(&desk, "desk", 4);
+        let remote = open_remote(Some(&file), PW).unwrap();
+
+        // Nothing local: in sync after merging.
+        let (s, st) = step(&State::default(), "yut", &remote, PW, &meta(None)).unwrap();
+        assert!(matches!(st, Step::InSync));
+        // A local edit: upload, version + 1, Yutty's meta.
+        let mine = apply_batch(&s, "yut", 20, &[host("y1", "Y1")]).unwrap();
+        let (merged, st) = step(&mine, "yut", &remote, PW, &meta(None)).unwrap();
+        let Step::Upload { bytes, deletions } = st else { panic!("{st:?}") };
+        assert!(deletions.is_empty());
+        let after = open_remote(Some(&bytes), PW).unwrap();
+        let Remote::V2 { meta: m, .. } = &after else { panic!() };
+        assert_eq!((m.version, m.device_id.as_str(), m.device_name.as_deref(), m.app_version.as_str()), (6, "yut", Some("Phone"), "Yutty 0.1"));
+        assert!(verified(&after, &merged));
+        // The upload is its own verification.
+        assert!(matches!(step(&merged, "yut", &after, PW, &meta(None)).unwrap().1, Step::InSync));
+
+        // Never creates or replaces a schema-1 file.
+        assert!(matches!(step(&mine, "yut", &Remote::Missing, PW, &meta(None)).unwrap().1, Step::NoFile));
+    }
+
+    #[test]
+    fn bulk_deletions_need_the_exact_confirmation() {
+        let hosts: Vec<Mutation> = (0..5).map(|i| host(&format!("h{i}"), &format!("Host {i}"))).collect();
+        let desk = apply_batch(&State::default(), "desk", 10, &hosts).unwrap();
+        let remote = open_remote(Some(&upload(&desk, "desk", 0)), PW).unwrap();
+        let del = |s: &State, ids: &[&str]| {
+            let m: Vec<Mutation> = ids.iter().map(|id| Mutation::EntityDelete { collection: "hosts".into(), entity_id: id.to_string() }).collect();
+            apply_batch(s, "yut", 20, &m).unwrap()
+        };
+        let base = absorb(&State::default(), "yut", match &remote { Remote::V2 { state, .. } => state, _ => unreachable!() }).unwrap();
+
+        // Three deletions go through.
+        let (_, st) = step(&del(&base, &["h0", "h1", "h2"]), "yut", &remote, PW, &meta(None)).unwrap();
+        assert!(matches!(st, Step::Upload { ref deletions, .. } if deletions.len() == 3));
+        // Four need confirmation, and only that exact set's token works.
+        let four = del(&base, &["h0", "h1", "h2", "h3"]);
+        let (_, st) = step(&four, "yut", &remote, PW, &meta(None)).unwrap();
+        let Step::ConfirmDeletions { deletions, token } = st else { panic!("{st:?}") };
+        assert_eq!(deletions[0].label.as_deref(), Some("Host 0"));
+        let five = del(&base, &["h0", "h1", "h2", "h3", "h4"]);
+        assert!(matches!(step(&five, "yut", &remote, PW, &meta(Some(&token))).unwrap().1, Step::ConfirmDeletions { .. }));
+        assert!(matches!(step(&four, "yut", &remote, PW, &meta(Some(&token))).unwrap().1, Step::Upload { .. }));
     }
 }

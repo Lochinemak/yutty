@@ -18,6 +18,8 @@
 //!     → {"refused":"notFound|proxy|jumpHosts|<transport>"} or the resolved connection
 //!   {"op":"pull","state":S|null,"device":D,"file":"<sync file text>"|null,"password":P}
 //!     → {"outcome":"merged|noFile|oldFormat","changed":bool,"state":S}, or {"error",…}
+//!   {"op":"step","state":S|null,"device":D,"file":F|null,"password":P,"now":T,"allowedDeletions":K?}
+//!     → {"state":S,"step":"inSync|upload|confirm|noFile|oldFormat","file"?,"deletions"?,"token"?}
 //!   {"op":"s3Authorization","method":M,"uri":U,"headers":[[k,v]…],"payloadHash":H,
 //!    "accessKeyId":A,"secret":K,"region":R,"amzDate":T} → the Authorization value
 //!   {"op":"hostEdit","snapshot":P,"input":{…},"newId":H,"now":T}
@@ -226,6 +228,45 @@ fn crdt_op(r: &Value) -> Result<Value, CrdtError> {
                 Err(SyncError::Lineage(e)) => Err(e),
                 Err(e) => Err(bad(&e.to_string())),
             }
+        }
+        "step" => {
+            use yutty_vault::sync::{self, Step, StepMeta, SyncError};
+            let file = r.get("file").and_then(Value::as_str);
+            let device = r.get("device").and_then(Value::as_str).ok_or_else(|| bad("device"))?;
+            let pw = r.get("password").and_then(Value::as_str).ok_or_else(|| bad("password"))?;
+            let fail = |e: SyncError| match e {
+                SyncError::Lineage(e) => e,
+                e @ SyncError::RolledBack { .. } => bad(&format!("rolledBack: {e}")),
+                e => bad(&e.to_string()),
+            };
+            let remote = sync::open_remote(file.map(str::as_bytes), pw).map_err(fail)?;
+            let meta = StepMeta {
+                device_name: Some("Yutty conformance"),
+                app_version: "Yutty test",
+                now_ms: int("now")?,
+                allowed_deletions: r.get("allowedDeletions").and_then(Value::as_str),
+            };
+            let (s, step) = sync::step(&state("state")?, device, &remote, pw, &meta).map_err(fail)?;
+            let mut out = json!({"state": crdt::state_to_local_json(&s)});
+            let list = |d: &[sync::Deletion]| -> Value {
+                d.iter().map(|d| json!({"collection": d.collection, "id": d.id, "label": d.label})).collect()
+            };
+            match step {
+                Step::InSync => out["step"] = json!("inSync"),
+                Step::NoFile => out["step"] = json!("noFile"),
+                Step::OldFormat => out["step"] = json!("oldFormat"),
+                Step::Upload { bytes, deletions } => {
+                    out["step"] = json!("upload");
+                    out["file"] = json!(String::from_utf8(bytes).map_err(|e| bad(&e.to_string()))?);
+                    out["deletions"] = list(&deletions);
+                }
+                Step::ConfirmDeletions { deletions, token } => {
+                    out["step"] = json!("confirm");
+                    out["deletions"] = list(&deletions);
+                    out["token"] = json!(token);
+                }
+            }
+            Ok(out)
         }
         "s3Authorization" => {
             let s = |k: &str| r.get(k).and_then(Value::as_str).ok_or_else(|| bad(k));

@@ -143,7 +143,7 @@
     <string name="term_flood">洪泛输出</string>
     <string name="term_clear">清屏</string>
     <string name="sync_title">同步</string>
-    <string name="sync_intro">目前为只读：Yutty 从 S3 下载桌面端的保险库并合并到本机，不会上传或修改文件。请填写与桌面端相同的设置和主密码。</string>
+    <string name="sync_intro">Yutty 读取桌面端存在 S3 上的保险库，并合并到本机。打开上传后，在这里做的修改会写回同一个文件。请使用与桌面端相同的设置和主密码。</string>
     <string name="sync_settings_row">与桌面端同步（S3）</string>
     <string name="sync_endpoint">服务地址</string>
     <string name="sync_endpoint_hint">使用 AWS 时留空</string>
@@ -181,4 +181,25 @@
     <string name="sync_error_invalid">无法读取保险库文件：%1$s</string>
     <string name="sync_error_lineage">S3 上的保险库与本机的历史不一致，没有合并任何内容。</string>
     <string name="sync_error_rollback">本机副本比它自己在 S3 上的改动还旧，没有合并任何内容。</string>
+    <string name="sync_upload">上传本机的修改</string>
+    <string name="sync_upload_hint">在这里修改的主机、密钥和身份会写入共享的保险库。</string>
+    <string name="sync_upload_confirm">要打开上传吗？在这台手机上做的修改会写入所有设备共享的保险库。可以的话先用测试保险库试一下，并保留桌面端的备份。</string>
+    <string name="sync_upload_turn_on">打开</string>
+    <string name="sync_pending">本机有修改等待上传。</string>
+    <string name="sync_pending_off">打开上传之前，在这里做的修改只保存在本机。</string>
+    <string name="sync_result_uploaded">修改已上传</string>
+    <string name="sync_result_confirm">等待你确认删除</string>
+    <string name="sync_error_selfcheck">上传前的自检没有通过，Yutty 已停止，没有写入任何内容。（%1$s）</string>
+    <string name="sync_error_gone">上传过程中保险库文件从 S3 上消失了。Yutty 不会新建文件。</string>
+    <string name="sync_error_busy">另一台设备一直在修改保险库，稍后会再试。</string>
+    <string name="sync_adopt">使用 S3 上的副本</string>
+    <string name="sync_adopt_confirm">用 S3 上的副本替换本机的保险库吗？本机上有、但 S3 上没有的修改会丢失。</string>
+    <string name="sync_adopt_action">替换</string>
+    <string name="sync_confirm_title">要在所有设备上删除 %1$d 项吗？</string>
+    <string name="sync_confirm_text">上传会在所有同步这个保险库的设备上删除以下内容：</string>
+    <string name="sync_confirm_upload">删除并上传</string>
+    <string name="sync_confirm_later">暂不</string>
+    <string name="sync_kind_hosts">主机</string>
+    <string name="sync_kind_keys">密钥</string>
+    <string name="sync_kind_identities">身份</string>
 </resources>

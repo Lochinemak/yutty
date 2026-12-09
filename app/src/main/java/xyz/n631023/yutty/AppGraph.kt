@@ -1,6 +1,8 @@
 package xyz.n631023.yutty
 
 import android.content.Context
+import android.os.Build
+import android.provider.Settings
 import java.io.File
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -28,7 +30,14 @@ class AppGraph(context: Context, scope: CoroutineScope) {
     private val repository = VaultRepository(vault, scope)
     val hosts: HostRepository = repository
     val keychain: Keychain = repository
-    val sync = SyncRepository(vault, repository, scope)
+    val sync = SyncRepository(
+        vault,
+        repository,
+        scope,
+        backups = File(context.applicationContext.filesDir, "sync-backups"),
+        deviceName = deviceName(context),
+        appVersion = "Yutty ${BuildConfig.VERSION_NAME}",
+    )
     val sessions = SessionRegistry(context, core, vault, { settings.terminal.value }, scope)
 
     init {
@@ -63,3 +72,8 @@ class AppGraph(context: Context, scope: CoroutineScope) {
         }
     }
 }
+
+/** What the desktop shows as "last synced by": the name the user gave the phone. */
+private fun deviceName(context: Context): String =
+    Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)?.takeIf { it.isNotBlank() }
+        ?: "${Build.MANUFACTURER} ${Build.MODEL}"

@@ -5,6 +5,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -64,6 +65,7 @@ import xyz.n631023.yutty.R
 import xyz.n631023.yutty.core.FfiException
 import xyz.n631023.yutty.core.PullResult
 import xyz.n631023.yutty.data.S3Draft
+import xyz.n631023.yutty.data.SyncOutcome
 import xyz.n631023.yutty.data.SyncState
 import xyz.n631023.yutty.ui.common.SavedPasswordField
 
@@ -75,6 +77,7 @@ sealed interface SyncMessage {
 fun messageFor(result: PullResult): SyncMessage.Res = when (result) {
     is PullResult.Merged -> SyncMessage.Res(if (result.changed) R.string.sync_result_new else R.string.sync_result_merged)
     PullResult.Unchanged -> SyncMessage.Res(R.string.sync_result_merged)
+    PullResult.Uploaded -> SyncMessage.Res(R.string.sync_result_uploaded)
     PullResult.NoFile -> SyncMessage.Res(R.string.sync_result_no_file)
     PullResult.OldFormat -> SyncMessage.Res(R.string.sync_result_old_format)
 }
@@ -86,8 +89,20 @@ fun messageFor(reason: String?, detail: String?): SyncMessage.Res = when (reason
     "password" -> SyncMessage.Res(R.string.sync_error_password)
     "lineage" -> SyncMessage.Res(R.string.sync_error_lineage)
     "rollback" -> SyncMessage.Res(R.string.sync_error_rollback)
+    "selfcheck" -> SyncMessage.Res(R.string.sync_error_selfcheck, detail)
+    "noFile" -> SyncMessage.Res(R.string.sync_error_gone)
+    "busy" -> SyncMessage.Res(R.string.sync_error_busy)
     else -> SyncMessage.Res(R.string.sync_error_invalid, detail)
 }
+
+/** `null` when the outcome needs no message (a confirmation shows its own dialog). */
+fun messageFor(outcome: SyncOutcome): SyncMessage.Res? = when (outcome) {
+    is SyncOutcome.Done -> messageFor(outcome.result)
+    is SyncOutcome.NeedsConfirmation -> null
+}
+
+/** Errors that only taking the store's copy resolves. */
+fun SyncState.canAdopt() = lastResult == "error" && (errorReason == "lineage" || errorReason == "rollback")
 
 fun Throwable.syncMessage(): SyncMessage.Res =
     if (this is FfiException.Sync) messageFor(reason, detail) else SyncMessage.Res(R.string.sync_error_invalid, message)
@@ -126,6 +141,16 @@ class SyncViewModel(private val graph: AppGraph) : ViewModel() {
     private suspend fun run(force: Boolean) {
         if (!graph.sync.state.value.configured) return
         val msg = runCatching { graph.sync.sync(force) }.fold({ messageFor(it) }, { it.syncMessage() })
+        msg?.let { _messages.tryEmit(it) }
+    }
+
+    fun setUpload(enabled: Boolean) = viewModelScope.launch {
+        graph.sync.setUpload(enabled)
+        if (enabled) run(force = false)
+    }
+
+    fun adopt() = viewModelScope.launch {
+        val msg = runCatching { graph.sync.adoptRemote() }.fold({ SyncMessage.Res(R.string.sync_result_new) }, { it.syncMessage() })
         _messages.tryEmit(msg)
     }
 
@@ -143,6 +168,8 @@ fun SyncScreen(graph: AppGraph, onBack: () -> Unit, vm: SyncViewModel = viewMode
     val snackbar = remember { SnackbarHostState() }
     val resources = LocalResources.current
     var confirmRemove by rememberSaveable { mutableStateOf(false) }
+    var confirmUpload by rememberSaveable { mutableStateOf(false) }
+    var confirmAdopt by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(vm) {
         vm.messages.collect { m -> snackbar.showSnackbar(resources.getString(m.id, m.arg.orEmpty())) }
     }
@@ -177,7 +204,24 @@ fun SyncScreen(graph: AppGraph, onBack: () -> Unit, vm: SyncViewModel = viewMode
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             AnimatedVisibility(state.configured) {
-                StatusCard(state, onSync = vm::syncNow)
+                StatusCard(state, onSync = vm::syncNow, onAdopt = { confirmAdopt = true })
+            }
+            AnimatedVisibility(state.configured) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(stringResource(R.string.sync_upload), style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            stringResource(R.string.sync_upload_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = state.uploadEnabled,
+                        enabled = !state.running,
+                        onCheckedChange = { on -> if (on) confirmUpload = true else vm.setUpload(false) },
+                    )
+                }
             }
 
             Field(R.string.sync_endpoint, d.endpoint, placeholder = R.string.sync_endpoint_hint, keyboard = KeyboardType.Uri,
@@ -222,6 +266,34 @@ fun SyncScreen(graph: AppGraph, onBack: () -> Unit, vm: SyncViewModel = viewMode
         }
     }
 
+    if (confirmUpload) {
+        AlertDialog(
+            onDismissRequest = { confirmUpload = false },
+            text = { Text(stringResource(R.string.sync_upload_confirm)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmUpload = false
+                    vm.setUpload(true)
+                }) { Text(stringResource(R.string.sync_upload_turn_on)) }
+            },
+            dismissButton = { TextButton(onClick = { confirmUpload = false }) { Text(stringResource(R.string.cancel)) } },
+        )
+    }
+
+    if (confirmAdopt) {
+        AlertDialog(
+            onDismissRequest = { confirmAdopt = false },
+            text = { Text(stringResource(R.string.sync_adopt_confirm)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmAdopt = false
+                    vm.adopt()
+                }) { Text(stringResource(R.string.sync_adopt_action), color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmAdopt = false }) { Text(stringResource(R.string.cancel)) } },
+        )
+    }
+
     if (confirmRemove) {
         AlertDialog(
             onDismissRequest = { confirmRemove = false },
@@ -238,7 +310,7 @@ fun SyncScreen(graph: AppGraph, onBack: () -> Unit, vm: SyncViewModel = viewMode
 }
 
 @Composable
-private fun StatusCard(state: SyncState, onSync: () -> Unit) {
+private fun StatusCard(state: SyncState, onSync: () -> Unit, onAdopt: () -> Unit) {
     val error = state.lastResult == "error"
     Card(
         colors = if (error) {
@@ -266,10 +338,24 @@ private fun StatusCard(state: SyncState, onSync: () -> Unit) {
                     "error" -> messageFor(state.errorReason, state.errorDetail)
                     "noFile" -> messageFor(PullResult.NoFile)
                     "oldFormat" -> messageFor(PullResult.OldFormat)
+                    "uploaded" -> messageFor(PullResult.Uploaded)
+                    "confirm" -> SyncMessage.Res(R.string.sync_result_confirm)
                     null -> null
                     else -> SyncMessage.Res(R.string.sync_result_merged)
                 }
                 if (m != null) Text(stringResource(m.id, m.arg.orEmpty()), style = MaterialTheme.typography.bodySmall)
+                if (state.pendingChanges == true) {
+                    Text(
+                        stringResource(if (state.uploadEnabled) R.string.sync_pending else R.string.sync_pending_off),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                if (state.canAdopt() && !state.running) {
+                    TextButton(onClick = onAdopt, contentPadding = PaddingValues(0.dp)) {
+                        Text(stringResource(R.string.sync_adopt))
+                    }
+                }
             }
             Spacer(Modifier.width(12.dp))
             if (state.running) {

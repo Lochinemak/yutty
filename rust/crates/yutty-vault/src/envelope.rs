@@ -18,7 +18,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 pub const FILE_NAME: &str = "netcatty-vault.json";
@@ -204,9 +204,28 @@ pub fn encrypt_with(
     }
 }
 
+/// The last key derived, so that reading back a file we just wrote (the
+/// self-check, then the verification download) does not pay for another
+/// 600 000 rounds. Keyed by a digest of everything that goes into the key.
+type Key = Zeroizing<[u8; 32]>;
+/// (digest of the inputs, derived key)
+static LAST_KEY: std::sync::Mutex<Option<(Key, Key)>> = std::sync::Mutex::new(None);
+
 fn derive_key(password: &str, salt: &[u8], iterations: u32) -> Zeroizing<[u8; 32]> {
+    let mut h = Sha256::new();
+    for part in [password.as_bytes(), salt, &iterations.to_be_bytes()] {
+        h.update((part.len() as u64).to_be_bytes());
+        h.update(part);
+    }
+    let id = Zeroizing::new(<[u8; 32]>::from(h.finalize()));
+    if let Some((cached_id, key)) = LAST_KEY.lock().unwrap().as_ref()
+        && cached_id[..] == id[..]
+    {
+        return key.clone();
+    }
     let mut key = Zeroizing::new([0u8; 32]);
     pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), salt, iterations, &mut key[..]);
+    *LAST_KEY.lock().unwrap() = Some((id, key.clone()));
     key
 }
 

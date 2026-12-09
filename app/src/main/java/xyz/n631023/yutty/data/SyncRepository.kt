@@ -3,12 +3,17 @@ package xyz.n631023.yutty.data
 import android.util.Log
 import androidx.compose.runtime.Immutable
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import kotlin.random.Random
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -17,12 +22,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import xyz.n631023.yutty.core.DeletionRecord
 import xyz.n631023.yutty.core.FfiException
 import xyz.n631023.yutty.core.HttpRequest
 import xyz.n631023.yutty.core.PasswordChange
 import xyz.n631023.yutty.core.PullResult
 import xyz.n631023.yutty.core.S3Settings
 import xyz.n631023.yutty.core.S3SettingsInput
+import xyz.n631023.yutty.core.SyncStep
 import xyz.n631023.yutty.core.Vault
 
 /** What the sync screen and the host list show. */
@@ -30,13 +37,25 @@ import xyz.n631023.yutty.core.Vault
 data class SyncState(
     val configured: Boolean = false,
     val running: Boolean = false,
+    /** Write-back: this device's changes are uploaded. */
+    val uploadEnabled: Boolean = false,
+    /** This device has changes the store lacks (as of the last read); `null` before any read. */
+    val pendingChanges: Boolean? = null,
     val lastSuccessMs: Long? = null,
-    /** `merged`, `unchanged`, `noFile`, `oldFormat` or `error`. */
+    /** `merged`, `unchanged`, `uploaded`, `noFile`, `oldFormat`, `confirm` or `error`. */
     val lastResult: String? = null,
-    /** For errors: `config`, `credentials`, `network`, `password`, `invalid`, `lineage`, `rollback`. */
+    /**
+     * For errors: `config`, `credentials`, `network`, `password`, `invalid`,
+     * `lineage`, `rollback`, `selfcheck`, `noFile`, `busy`.
+     */
     val errorReason: String? = null,
     val errorDetail: String? = null,
+    /** An upload is waiting for the user to accept these deletions. */
+    val confirmation: DeletionConfirmation? = null,
 )
+
+@Immutable
+data class DeletionConfirmation(val items: List<DeletionRecord>, val token: String)
 
 /** The S3 form. Secrets: `null` keeps the saved value, `""` clears it. */
 @Immutable
@@ -56,14 +75,19 @@ data class S3Draft(
 )
 
 /**
- * Read-only sync from S3. Rust builds and signs the request and judges the
- * response; this class only moves bytes, so the secret key and the master
- * password never reach the JVM after they are saved.
+ * Sync with S3: pull, and with write-back on, upload this device's changes.
+ * Rust builds and signs every request and judges every response; this class
+ * only moves bytes, so the secret key and the master password never reach
+ * the JVM after they are saved. The loop follows docs/protocol/sync-cycle.md
+ * §3: download, merge, upload where needed, then download again to verify.
  */
 class SyncRepository(
     private val vault: CompletableDeferred<Vault>,
     private val data: VaultRepository,
     private val scope: CoroutineScope,
+    private val backups: File,
+    private val deviceName: String?,
+    private val appVersion: String,
 ) {
     private val _state = MutableStateFlow(SyncState())
     val state: StateFlow<SyncState> = _state.asStateFlow()
@@ -76,17 +100,30 @@ class SyncRepository(
                 if (_state.value.configured) sync()
             }
         }
+        // Local edits go out on their own, a moment after the last one.
+        scope.launch {
+            @OptIn(FlowPreview::class)
+            data.localChanges.debounce(AUTO_SYNC_DELAY_MS).collect {
+                val s = _state.value
+                if (s.configured && s.uploadEnabled && s.confirmation == null) {
+                    runCatching { sync() }
+                }
+            }
+        }
     }
 
-    private fun publish(v: Vault, running: Boolean = false) {
+    private fun publish(v: Vault, running: Boolean = false, confirmation: DeletionConfirmation? = null) {
         val s = v.syncStatus()
         _state.value = SyncState(
             configured = s.configured,
             running = running,
+            uploadEnabled = s.uploadEnabled,
+            pendingChanges = s.pendingChanges,
             lastSuccessMs = s.lastSuccessMs,
             lastResult = s.lastResult,
             errorReason = s.lastErrorReason,
             errorDetail = s.lastError,
+            confirmation = confirmation,
         )
     }
 
@@ -118,41 +155,126 @@ class SyncRepository(
         publish(v)
     }
 
-    /**
-     * Downloads and merges the sync file. Returns the result, or throws
-     * [FfiException.Sync] (already recorded in [state]). Concurrent calls
-     * wait for the running one.
-     */
-    suspend fun sync(force: Boolean = false): PullResult = lock.withLock {
+    suspend fun setUpload(enabled: Boolean) = withContext(Dispatchers.IO) {
         val v = vault.await()
-        _state.update { it.copy(running = true) }
-        // A failure before Rust saw a response is not in its status record.
-        var networkError: String? = null
+        v.setSyncUpload(enabled)
+        publish(v)
+    }
+
+    /**
+     * The user accepted the deletions: upload them. Runs in the app's scope,
+     * since the dialog that asked goes away as soon as the cycle starts.
+     */
+    fun confirmDeletions(token: String) {
+        scope.launch { runCatching { sync(allowedDeletions = token) } }
+    }
+
+    /** The user declined the deletions: they stay on this device, nothing is uploaded. */
+    fun dismissConfirmation() {
+        _state.update { it.copy(confirmation = null) }
+    }
+
+    /**
+     * Runs one sync cycle. Returns how it ended, or throws
+     * [FfiException.Sync] (already recorded in [state]). When an upload
+     * would delete several entries, ends with [SyncOutcome.NeedsConfirmation]
+     * and sets [SyncState.confirmation]; run again with its token to go on.
+     * Concurrent calls wait for the running one.
+     */
+    suspend fun sync(force: Boolean = false, allowedDeletions: String? = null): SyncOutcome = lock.withLock {
+        val v = vault.await()
+        _state.update { it.copy(running = true, confirmation = null) }
+        var confirmation: DeletionConfirmation? = null
+        // A failure Rust never saw is not in its status record.
+        var failure: Pair<String, String>? = null
         try {
             withContext(Dispatchers.IO) {
-                val request = v.s3DownloadRequest(force)
-                val (status, body, etag) = try {
-                    send(request)
-                } catch (e: IOException) {
-                    Log.w(TAG, "sync request failed: ${e.javaClass.simpleName}")
-                    val msg = e.message ?: e.javaClass.simpleName
-                    networkError = msg
-                    throw FfiException.Sync("network", msg)
-                }
-                // Key derivation is CPU-bound.
-                val result = withContext(Dispatchers.Default) { v.applyS3Download(status.toUShort(), body, etag) }
-                if (result is PullResult.Merged && result.changed) data.reload()
-                result
+                val outcome = cycle(v, force, allowedDeletions)
+                if (outcome is SyncOutcome.NeedsConfirmation) confirmation = outcome.confirmation
+                outcome
             }
+        } catch (e: IOException) {
+            Log.w(TAG, "sync request failed: ${e.javaClass.simpleName}")
+            val msg = e.message ?: e.javaClass.simpleName
+            failure = "network" to msg
+            throw FfiException.Sync("network", msg)
+        } catch (e: NotConverged) {
+            failure = "busy" to "another device kept writing"
+            throw FfiException.Sync("busy", "another device kept writing")
         } finally {
-            publish(v)
-            networkError?.let { msg ->
-                _state.update { it.copy(lastResult = "error", errorReason = "network", errorDetail = msg) }
-            }
+            failure?.let { (reason, detail) -> runCatching { v.recordSyncFailure(reason, detail) } }
+            // Whatever merged is shown, even when a later round failed.
+            data.reload()
+            publish(v, confirmation = confirmation)
         }
     }
 
-    private fun send(r: HttpRequest): Triple<Int, ByteArray, String?> {
+    private suspend fun cycle(v: Vault, forceFirst: Boolean, allowedDeletions: String?): SyncOutcome {
+        var force = forceFirst
+        var uploads = 0
+        repeat(MAX_ROUNDS) {
+            val (status, body, etag) = send(v.s3DownloadRequest(force))
+            // Key derivation is CPU-bound.
+            val step = withContext(Dispatchers.Default) {
+                v.s3SyncStep(status.toUShort(), body, etag, deviceName, appVersion, allowedDeletions)
+            }
+            when (step) {
+                is SyncStep.Done -> return SyncOutcome.Done(step.result)
+                is SyncStep.ConfirmDeletions -> return SyncOutcome.NeedsConfirmation(DeletionConfirmation(step.items, step.token))
+                SyncStep.Refetch -> force = true
+                is SyncStep.Upload -> {
+                    // The file about to be replaced (an upload is only ever
+                    // built from a full download, never from a 304).
+                    keepBackup(body)
+                    if (uploads > 0) delay(jitter(uploads))
+                    uploads++
+                    val (putStatus, putBody, _) = send(step.request, step.body)
+                    v.s3UploadResult(putStatus.toUShort(), putBody, step.conditional)
+                    // Stored: read it back to verify. Retry: read what won.
+                    force = true
+                }
+            }
+        }
+        throw NotConverged()
+    }
+
+    /**
+     * Recovery from a `lineage` or `rollback` error: this device takes the
+     * store's copy and drops its own changes the store does not have.
+     */
+    suspend fun adoptRemote() = lock.withLock {
+        val v = vault.await()
+        _state.update { it.copy(running = true) }
+        try {
+            withContext(Dispatchers.IO) {
+                val (status, body, etag) = send(v.s3DownloadRequest(true))
+                withContext(Dispatchers.Default) { v.s3AdoptRemote(status.toUShort(), body, etag) }
+            }
+        } finally {
+            data.reload()
+            publish(v)
+        }
+    }
+
+    /**
+     * Keeps the last few files this device replaced on the store, as they
+     * were (still encrypted, restorable on the desktop). Excluded from
+     * Android backup with the rest of the app's files.
+     */
+    private fun keepBackup(body: ByteArray) {
+        runCatching {
+            backups.mkdirs()
+            val existing = backups.listFiles { f -> f.name.endsWith(".json") }.orEmpty().sortedBy { it.name }
+            if (existing.lastOrNull()?.readBytes()?.contentEquals(body) == true) return
+            val name = "netcatty-vault-${System.currentTimeMillis()}.json"
+            val tmp = File(backups, "$name.tmp")
+            tmp.outputStream().use { it.write(body); it.fd.sync() }
+            tmp.renameTo(File(backups, name))
+            (existing + File(backups, name)).sortedBy { it.name }.dropLast(KEEP_BACKUPS).forEach { it.delete() }
+        }.onFailure { Log.w(TAG, "could not keep a backup: ${it.javaClass.simpleName}") }
+    }
+
+    private fun send(r: HttpRequest, upload: ByteArray? = null): Triple<Int, ByteArray, String?> {
         val c = URL(r.url).openConnection() as HttpURLConnection
         try {
             c.requestMethod = r.method
@@ -161,6 +283,11 @@ class SyncRepository(
             c.instanceFollowRedirects = false
             c.useCaches = false
             r.headers.forEach { c.setRequestProperty(it.name, it.value) }
+            if (upload != null) {
+                c.doOutput = true
+                c.setFixedLengthStreamingMode(upload.size)
+                c.outputStream.use { it.write(upload) }
+            }
             val status = c.responseCode
             val stream = if (status >= 400) c.errorStream else c.inputStream
             val body = stream?.use { input ->
@@ -180,9 +307,18 @@ class SyncRepository(
         }
     }
 
+    private class NotConverged : Exception()
+
     private companion object {
         const val TAG = "YuttySync"
         const val MAX_BODY = 128 shl 20
+        /** Downloads per cycle: up to three uploads, each verified. */
+        const val MAX_ROUNDS = 7
+        const val AUTO_SYNC_DELAY_MS = 3_000L
+        const val KEEP_BACKUPS = 10
+
+        /** Full jitter, as the desktop does between its rounds. */
+        fun jitter(round: Int) = Random.nextLong(0, minOf(180L, 30L shl round) + 1)
 
         fun change(v: String?) = when (v) {
             null -> PasswordChange.Keep
@@ -202,4 +338,10 @@ class SyncRepository(
             hasMasterPassword = hasMasterPassword,
         )
     }
+}
+
+/** How a sync cycle ended. */
+sealed interface SyncOutcome {
+    data class Done(val result: PullResult) : SyncOutcome
+    data class NeedsConfirmation(val confirmation: DeletionConfirmation) : SyncOutcome
 }

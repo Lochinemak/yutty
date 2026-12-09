@@ -165,6 +165,32 @@ pub fn authorization(
 /// A signed `GET` of the sync file. With `etag`, asks for `304` when the
 /// object is unchanged.
 pub fn download_request(config: &S3Config, unix_secs: i64, etag: Option<&str>) -> Result<SignedRequest, S3Error> {
+    let mut req = signed_request(config, "GET", unix_secs, EMPTY_SHA256, vec![])?;
+    if let Some(e) = etag.filter(|e| !e.is_empty()) {
+        req.headers.push(("if-none-match".into(), e.to_string()));
+    }
+    Ok(req)
+}
+
+/// A signed `PUT` replacing the sync file with `body`. With `if_match`, the
+/// store refuses (`412`) when the object is no longer the one we read.
+/// Like the desktop: `Content-Type: application/json`, no checksum headers.
+pub fn upload_request(config: &S3Config, unix_secs: i64, body: &[u8], if_match: Option<&str>) -> Result<SignedRequest, S3Error> {
+    // Signed like the AWS CLI signs them.
+    let mut extra = vec![("content-type".to_string(), "application/json".to_string())];
+    if let Some(e) = if_match.filter(|e| !e.is_empty()) {
+        extra.push(("if-match".to_string(), e.to_string()));
+    }
+    signed_request(config, "PUT", unix_secs, &sha256_hex(body), extra)
+}
+
+fn signed_request(
+    config: &S3Config,
+    method: &str,
+    unix_secs: i64,
+    payload_hash: &str,
+    extra: Vec<(String, String)>,
+) -> Result<SignedRequest, S3Error> {
     let bucket = config.bucket.trim();
     if bucket.is_empty() {
         return Err(S3Error::Config("bucket is required".into()));
@@ -185,17 +211,18 @@ pub fn download_request(config: &S3Config, unix_secs: i64, etag: Option<&str>) -
     let date = amz_date(unix_secs);
     let mut signed = vec![
         ("host".to_string(), host.clone()),
-        ("x-amz-content-sha256".to_string(), EMPTY_SHA256.to_string()),
+        ("x-amz-content-sha256".to_string(), payload_hash.to_string()),
         ("x-amz-date".to_string(), date.clone()),
     ];
     if let Some(t) = config.session_token.as_deref().filter(|t| !t.trim().is_empty()) {
         signed.push(("x-amz-security-token".to_string(), t.trim().to_string()));
     }
+    signed.extend(extra);
     let auth = authorization(
-        "GET",
+        method,
         &path,
         &signed,
-        EMPTY_SHA256,
+        payload_hash,
         config.access_key_id.trim(),
         &config.secret_access_key,
         region(config),
@@ -203,10 +230,7 @@ pub fn download_request(config: &S3Config, unix_secs: i64, etag: Option<&str>) -
     );
     let mut headers: Vec<(String, String)> = signed.into_iter().filter(|(k, _)| k != "host").collect();
     headers.push(("authorization".into(), auth));
-    if let Some(e) = etag.filter(|e| !e.is_empty()) {
-        headers.push(("if-none-match".into(), e.to_string()));
-    }
-    Ok(SignedRequest { method: "GET".into(), url: format!("{}://{host}{path}", ep.scheme), headers })
+    Ok(SignedRequest { method: method.into(), url: format!("{}://{host}{path}", ep.scheme), headers })
 }
 
 /// What a `GET` of the sync file returned.
@@ -232,13 +256,43 @@ pub fn classify_download(status: u16, body: Vec<u8>) -> Result<Download, S3Error
         200..=299 => Ok(Download::File(body)),
         304 => Ok(Download::Unchanged),
         404 => Ok(Download::Missing),
-        _ => {
-            let text = String::from_utf8_lossy(&body);
-            let msg = xml_tag(&text, "Message").or_else(|| xml_tag(&text, "Code")).map(str::to_string);
-            let msg = msg.unwrap_or_else(|| format!("HTTP {status}"));
-            Err(if status == 401 || status == 403 { S3Error::Credentials(msg) } else { S3Error::Http(msg) })
-        }
+        _ => Err(error_for(status, &String::from_utf8_lossy(&body))),
     }
+}
+
+/// What a `PUT` of the sync file returned.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Upload {
+    /// Stored; the new object's `ETag` comes from the response header.
+    Stored,
+    /// `412`/`409`: someone replaced the file since we read it (or a
+    /// concurrent conditional write won). Read it again and retry.
+    Conflict,
+    /// `404` to a conditional write: the object was deleted meanwhile. We
+    /// never create the file, so this ends the cycle.
+    Gone,
+    /// The store does not implement `If-Match`. Retry without it; the
+    /// verification download still catches concurrent writers.
+    IfMatchUnsupported,
+}
+
+pub fn classify_upload(status: u16, body: &[u8], conditional: bool) -> Result<Upload, S3Error> {
+    let text = String::from_utf8_lossy(body);
+    let code = xml_tag(&text, "Code");
+    match status {
+        200..=299 => Ok(Upload::Stored),
+        409 | 412 if conditional => Ok(Upload::Conflict),
+        404 if conditional => Ok(Upload::Gone),
+        501 if conditional => Ok(Upload::IfMatchUnsupported),
+        400 if conditional && code == Some("NotImplemented") => Ok(Upload::IfMatchUnsupported),
+        _ => Err(error_for(status, &text)),
+    }
+}
+
+fn error_for(status: u16, text: &str) -> S3Error {
+    let msg = xml_tag(text, "Message").or_else(|| xml_tag(text, "Code")).map(str::to_string);
+    let msg = msg.unwrap_or_else(|| format!("HTTP {status}"));
+    if status == 401 || status == 403 { S3Error::Credentials(msg) } else { S3Error::Http(msg) }
 }
 
 #[cfg(test)]
@@ -317,5 +371,31 @@ mod tests {
         assert_eq!(classify_download(403, b"<Error><Code>AccessDenied</Code><Message>nope</Message></Error>".to_vec()),
             Err(S3Error::Credentials("nope".into())));
         assert_eq!(classify_download(500, b"oops".to_vec()), Err(S3Error::Http("HTTP 500".into())));
+
+        assert_eq!(classify_upload(200, b"", true), Ok(Upload::Stored));
+        assert_eq!(classify_upload(412, b"", true), Ok(Upload::Conflict));
+        assert_eq!(classify_upload(409, b"", true), Ok(Upload::Conflict));
+        assert_eq!(classify_upload(404, b"", true), Ok(Upload::Gone));
+        assert_eq!(classify_upload(501, b"", true), Ok(Upload::IfMatchUnsupported));
+        assert_eq!(classify_upload(400, b"<Error><Code>NotImplemented</Code></Error>", true), Ok(Upload::IfMatchUnsupported));
+        assert_eq!(classify_upload(412, b"", false), Err(S3Error::Http("HTTP 412".into())));
+        assert_eq!(classify_upload(403, b"<Error><Code>SignatureDoesNotMatch</Code></Error>", true),
+            Err(S3Error::Credentials("SignatureDoesNotMatch".into())));
+    }
+
+    // A conditional PUT signed by the AWS CLI (botocore) against a recorder.
+    #[test]
+    fn upload_matches_botocore() {
+        let mut c = cfg("http://127.0.0.1:9931", true);
+        c.prefix = Some("a b".into());
+        let r = upload_request(&c, 1_796_752_216, br#"{"meta":{}}"#, Some("\"abc\"")).unwrap();
+        assert_eq!((r.method.as_str(), r.url.as_str()), ("PUT", "http://127.0.0.1:9931/my-bucket/a%20b/netcatty-vault.json"));
+        let get = |k: &str| r.headers.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("x-amz-content-sha256"), Some("e687ef92c8b55cc7615daca748f6f7e97140d6de2260fc05f3b623ac4552653f"));
+        assert_eq!(get("authorization"), Some("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261208/eu-west-3/s3/aws4_request, \
+            SignedHeaders=content-type;host;if-match;x-amz-content-sha256;x-amz-date, \
+            Signature=dea53684af9f87450a5a8315da181bf1d3477a7adc86f94e36e918283478fd33"));
+        assert_eq!(get("if-match"), Some("\"abc\""));
+        assert!(!upload_request(&c, 0, b"", None).unwrap().headers.iter().any(|(n, _)| n == "if-match"));
     }
 }

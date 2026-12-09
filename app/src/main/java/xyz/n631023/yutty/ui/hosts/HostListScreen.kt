@@ -82,6 +82,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalResources
 import xyz.n631023.yutty.core.PullResult
+import xyz.n631023.yutty.data.SyncOutcome
 import xyz.n631023.yutty.ui.sync.SyncMessage
 import xyz.n631023.yutty.ui.sync.messageFor
 import xyz.n631023.yutty.ui.sync.syncMessage
@@ -111,8 +112,11 @@ class HostListViewModel(private val graph: AppGraph) : ViewModel() {
         return runCatching { graph.sync.sync() }.fold(
             { r ->
                 when (r) {
-                    is PullResult.Merged, PullResult.Unchanged -> null
-                    else -> messageFor(r)
+                    is SyncOutcome.Done -> when (r.result) {
+                        is PullResult.Merged, PullResult.Unchanged -> null
+                        else -> messageFor(r.result)
+                    }
+                    is SyncOutcome.NeedsConfirmation -> null
                 }
             },
             { it.syncMessage() },

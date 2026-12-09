@@ -1,13 +1,16 @@
-//! Read-only sync from S3 (M3). Settings, the master password and the last
+//! Sync with S3: pull (M3) and write-back (M4). Settings, the master password and the last
 //! result live in the replica's device-local area, sealed with it; they
 //! never enter the shared state. Kotlin sends the signed request and hands
 //! the response back, so the secret key and master password stay here.
 
+use std::collections::BTreeMap;
+
 use serde_json::{Map, Value, json};
-use yutty_vault::crdt::merge_states;
+use yutty_vault::crdt::{State, dominates, merge_states};
 use yutty_vault::envelope::EnvelopeError;
-use yutty_vault::s3::{self, Download, S3Config, S3Error};
-use yutty_vault::sync::{self, PullOutcome, SyncError};
+use yutty_vault::replica::new_device_id;
+use yutty_vault::s3::{self, Download, S3Config, S3Error, Upload};
+use yutty_vault::sync::{self, Deletion, Remote, Step, StepMeta, SyncError};
 use zeroize::Zeroizing;
 
 use crate::FfiError;
@@ -54,12 +57,15 @@ pub struct HttpRequest {
     pub headers: Vec<HttpHeader>,
 }
 
+/// How a sync cycle ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum PullResult {
     /// Merged; `changed` says whether anything new arrived.
     Merged { changed: bool },
-    /// Same file as last time (`304`).
+    /// Same file as last time (`304`) and nothing to upload.
     Unchanged,
+    /// This device's changes were uploaded and read back from the store.
+    Uploaded,
     /// No sync file at this location yet.
     NoFile,
     /// The desktop has not enabled convergent sync (schema 1 file).
@@ -67,11 +73,44 @@ pub enum PullResult {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct DeletionRecord {
+    pub collection: String,
+    pub id: String,
+    pub label: Option<String>,
+}
+
+/// What to do after a download (see `SyncRepository` for the loop).
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum SyncStep {
+    Done { result: PullResult },
+    /// Download again without `If-None-Match`: the body is needed.
+    Refetch,
+    /// Send this `PUT`, then hand the response to `s3_upload_result`.
+    Upload { request: HttpRequest, body: Vec<u8>, conditional: bool },
+    /// The upload would delete these for every device; ask, then run the
+    /// cycle again with `token`.
+    ConfirmDeletions { items: Vec<DeletionRecord>, token: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum UploadOutcome {
+    /// Stored; download again to verify.
+    Stored,
+    /// Someone replaced the file first; download again and retry.
+    Retry,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct SyncStatus {
     pub configured: bool,
+    pub upload_enabled: bool,
+    /// This device has changes the store does not have yet (as of the last
+    /// file read). `None` until a file was read.
+    pub pending_changes: Option<bool>,
     pub last_attempt_ms: Option<i64>,
     pub last_success_ms: Option<i64>,
-    /// `merged`, `unchanged`, `noFile`, `oldFormat` or `error`.
+    /// `merged`, `unchanged`, `uploaded`, `noFile`, `oldFormat`, `confirm`
+    /// or `error`.
     pub last_result: Option<String>,
     /// For `error`: the `FfiError::Sync` reason and detail.
     pub last_error_reason: Option<String>,
@@ -95,6 +134,7 @@ fn from_sync(e: SyncError) -> FfiError {
         SyncError::Envelope(EnvelopeError::Authentication) => sync_err("password", "wrong master password"),
         SyncError::Lineage(e) => sync_err("lineage", e),
         e @ SyncError::RolledBack { .. } => sync_err("rollback", e),
+        e @ SyncError::SelfCheck(_) => sync_err("selfcheck", e),
         e => sync_err("invalid", e),
     }
 }
@@ -127,7 +167,9 @@ fn record(sec: &mut Map<String, Value>, now: i64, result: Result<&str, &FfiError
     match result {
         Ok(kind) => {
             st.insert("result".into(), json!(kind));
-            st.insert("successAt".into(), json!(now));
+            if kind != "confirm" {
+                st.insert("successAt".into(), json!(now));
+            }
             st.remove("reason");
             st.remove("error");
         }
@@ -200,7 +242,7 @@ impl Vault {
             }
             sec.insert("s3".into(), Value::Object(c));
             if changed {
-                sec.remove("etag");
+                forget_remote(&mut sec);
             }
             r.local.insert(LOCAL_KEY.into(), Value::Object(sec));
             Ok(())
@@ -222,6 +264,8 @@ impl Vault {
         let st = sec.get("status").and_then(Value::as_object).cloned().unwrap_or_default();
         SyncStatus {
             configured: config(&sec).is_some() && text(&sec, "masterPassword").is_some(),
+            upload_enabled: upload_enabled(&sec),
+            pending_changes: remote_vector(&sec).map(|v| !dominates(&v, &r.state.vector)),
             last_attempt_ms: st.get("at").and_then(Value::as_i64),
             last_success_ms: st.get("successAt").and_then(Value::as_i64),
             last_result: text(&st, "result"),
@@ -230,93 +274,272 @@ impl Vault {
         }
     }
 
+    /// The master switch for write-back. Off by default.
+    pub fn set_sync_upload(&self, enabled: bool) -> Result<(), FfiError> {
+        self.update(|r| {
+            let mut sec = section(&r.local);
+            sec.insert("upload".into(), json!(enabled));
+            r.local.insert(LOCAL_KEY.into(), Value::Object(sec));
+            Ok(())
+        })
+    }
+
+    /// Records a cycle that ended without an answer from the vault (network
+    /// failure, too many rounds). `reason` as in `FfiError::Sync`.
+    pub fn record_sync_failure(&self, reason: String, detail: String) -> Result<(), FfiError> {
+        let now = now_ms();
+        self.update(|r| {
+            let mut sec = section(&r.local);
+            record(&mut sec, now, Err(&sync_err(&reason, detail)));
+            r.local.insert(LOCAL_KEY.into(), Value::Object(sec));
+            Ok(())
+        })
+    }
+
     /// The signed `GET` for the sync file, conditional on the last `ETag`
     /// unless `force`.
     pub fn s3_download_request(&self, force: bool) -> Result<HttpRequest, FfiError> {
         let r = self.inner.lock().unwrap();
         let sec = section(&r.local);
         let c = config(&sec).ok_or_else(|| sync_err("config", "S3 is not set up"))?;
-        let etag = if force { None } else { text(&sec, "etag") };
+        // A 304 is only useful when we know what the cached file held.
+        let etag = if force || remote_vector(&sec).is_none() {
+            None
+        } else {
+            sec.get("remote").and_then(|r| r.get("etag")).and_then(Value::as_str).map(String::from)
+        };
         let req = s3::download_request(&c, now_ms() / 1000, etag.as_deref()).map_err(from_s3)?;
-        Ok(HttpRequest {
-            method: req.method,
-            url: req.url,
-            headers: req.headers.into_iter().map(|(name, value)| HttpHeader { name, value }).collect(),
-        })
+        Ok(http(req))
     }
 
-    /// Reads the response to [`Vault::s3_download_request`] and merges the
-    /// file into the replica. Never produces anything to upload. CPU-bound
-    /// (key derivation): call off the main thread. Errors are recorded in
-    /// the status and leave the vault as it was.
-    pub fn apply_s3_download(&self, status: u16, body: Vec<u8>, etag: Option<String>) -> Result<PullResult, FfiError> {
+    /// One round of a sync cycle: reads the response to
+    /// [`Vault::s3_download_request`], merges the file into the replica and,
+    /// with write-back on, says what to upload. CPU-bound (key derivation):
+    /// call off the main thread. Errors are recorded in the status and leave
+    /// the replica as it was; nothing is uploaded after an error.
+    pub fn s3_sync_step(
+        &self,
+        status: u16,
+        body: Vec<u8>,
+        etag: Option<String>,
+        device_name: Option<String>,
+        app_version: String,
+        allowed_deletions: Option<String>,
+    ) -> Result<SyncStep, FfiError> {
         let now = now_ms();
-        let result = self.pull(status, body);
         let etag = etag.filter(|e| !e.is_empty());
+        let result = self.decide(status, body, device_name.as_deref(), &app_version, allowed_deletions.as_deref(), now);
+        let step = self.update(|r| {
+            let mut sec = section(&r.local);
+            let step = match &result {
+                Err(e) => {
+                    record(&mut sec, now, Err(e));
+                    None
+                }
+                Ok(Decision::Refetch) => Some(SyncStep::Refetch),
+                Ok(Decision::Unchanged) => {
+                    record(&mut sec, now, Ok("unchanged"));
+                    Some(SyncStep::Done { result: PullResult::Unchanged })
+                }
+                Ok(Decision::Opened { merged, remote, step }) => {
+                    let before = r.state.vector.clone();
+                    if let Some(m) = merged {
+                        // Into the current replica: edits made meanwhile stay.
+                        r.state = merge_states(&r.state, m).map_err(vault_err)?;
+                    }
+                    match remote {
+                        Some((vector, version)) => {
+                            sec.insert("remote".into(), json!({"etag": etag, "vector": vector, "version": version}));
+                        }
+                        None => forget_remote(&mut sec),
+                    }
+                    let uploaded = sec.get("uploaded").and_then(Value::as_bool).unwrap_or(false);
+                    let done = |sec: &mut Map<String, Value>, kind: &str, result: PullResult| {
+                        sec.remove("uploaded");
+                        record(sec, now, Ok(kind));
+                        SyncStep::Done { result }
+                    };
+                    Some(match step {
+                        Step::NoFile => done(&mut sec, "noFile", PullResult::NoFile),
+                        Step::OldFormat => done(&mut sec, "oldFormat", PullResult::OldFormat),
+                        Step::InSync if uploaded => done(&mut sec, "uploaded", PullResult::Uploaded),
+                        Step::InSync => {
+                            let changed = r.state.vector != before;
+                            done(&mut sec, "merged", PullResult::Merged { changed })
+                        }
+                        Step::ConfirmDeletions { deletions, token } => {
+                            record(&mut sec, now, Ok("confirm"));
+                            SyncStep::ConfirmDeletions { items: deletions.iter().map(record_of).collect(), token: token.clone() }
+                        }
+                        Step::Upload { bytes, .. } => {
+                            let c = config(&sec).ok_or_else(|| sync_err("config", "S3 is not set up"))?;
+                            let if_match = if sec.get("ifMatch").and_then(Value::as_bool) == Some(false) { None } else { etag.clone() };
+                            let req = s3::upload_request(&c, now / 1000, bytes, if_match.as_deref()).map_err(from_s3)?;
+                            SyncStep::Upload { request: http(req), body: bytes.clone(), conditional: if_match.is_some() }
+                        }
+                    })
+                }
+            };
+            r.local.insert(LOCAL_KEY.into(), Value::Object(sec));
+            Ok(step)
+        })?;
+        result?;
+        Ok(step.expect("a step for every successful decision"))
+    }
+
+    /// Reads the response to an upload. `conditional` as in
+    /// [`SyncStep::Upload`]. After `Stored`, download again (forced) to
+    /// verify; after `Retry`, run the next round.
+    pub fn s3_upload_result(&self, status: u16, body: Vec<u8>, conditional: bool) -> Result<UploadOutcome, FfiError> {
+        let now = now_ms();
+        let outcome = s3::classify_upload(status, &body, conditional).map_err(from_s3).and_then(|u| match u {
+            Upload::Gone => Err(sync_err("noFile", "the sync file was deleted while uploading")),
+            u => Ok(u),
+        });
         self.update(|r| {
             let mut sec = section(&r.local);
-            match &result {
-                Ok((state, outcome)) => {
-                    if let Some(remote) = state {
-                        // Merge into the current replica: edits made while
-                        // the file was being decrypted are kept.
-                        r.state = merge_states(&r.state, remote).map_err(vault_err)?;
-                    }
-                    match (outcome, &etag) {
-                        (PullResult::Merged { .. } | PullResult::OldFormat, Some(e)) => {
-                            sec.insert("etag".into(), json!(e));
-                        }
-                        (PullResult::NoFile, _) => {
-                            sec.remove("etag");
-                        }
-                        _ => {}
-                    }
-                    let kind = match outcome {
-                        PullResult::Merged { .. } => "merged",
-                        PullResult::Unchanged => "unchanged",
-                        PullResult::NoFile => "noFile",
-                        PullResult::OldFormat => "oldFormat",
-                    };
-                    record(&mut sec, now, Ok(kind));
+            match &outcome {
+                Ok(Upload::Stored) => {
+                    sec.insert("uploaded".into(), json!(true));
                 }
+                Ok(Upload::IfMatchUnsupported) => {
+                    sec.insert("ifMatch".into(), json!(false));
+                }
+                Ok(_) => {}
                 Err(e) => record(&mut sec, now, Err(e)),
             }
             r.local.insert(LOCAL_KEY.into(), Value::Object(sec));
             Ok(())
         })?;
-        result.map(|(_, o)| o)
+        Ok(match outcome? {
+            Upload::Stored => UploadOutcome::Stored,
+            _ => UploadOutcome::Retry,
+        })
     }
-}
 
-impl Vault {
-    /// The decision, without holding the replica lock during key derivation.
-    fn pull(&self, status: u16, body: Vec<u8>) -> Result<(Option<yutty_vault::crdt::State>, PullResult), FfiError> {
-        let download = s3::classify_download(status, body).map_err(from_s3)?;
-        let bytes = match download {
-            Download::Unchanged => return Ok((None, PullResult::Unchanged)),
-            Download::Missing => None,
-            Download::File(b) => Some(b),
+    /// Recovery from a `lineage` or `rollback` error: replaces this device's
+    /// copy with the store's and starts writing under a new device ID. This
+    /// device's changes that the store does not have are dropped. Takes the
+    /// response to a forced download.
+    pub fn s3_adopt_remote(&self, status: u16, body: Vec<u8>, etag: Option<String>) -> Result<(), FfiError> {
+        let now = now_ms();
+        let Download::File(bytes) = s3::classify_download(status, body).map_err(from_s3)? else {
+            return Err(sync_err("noFile", "there is no vault in the store to use"));
         };
-        let (expected, device, password) = {
+        let password = {
             let r = self.inner.lock().unwrap();
-            let pw = text(&section(&r.local), "masterPassword").ok_or_else(|| sync_err("config", "no master password"))?;
-            (r.state.clone(), r.device_id.clone(), Zeroizing::new(pw))
+            Zeroizing::new(text(&section(&r.local), "masterPassword").ok_or_else(|| sync_err("config", "no master password"))?)
         };
-        let (state, outcome) = sync::pull(&expected, &device, bytes.as_deref(), &password).map_err(from_sync)?;
-        Ok(match outcome {
-            PullOutcome::Merged { changed } => (Some(state), PullResult::Merged { changed }),
-            PullOutcome::NoFile => (None, PullResult::NoFile),
-            PullOutcome::OldFormat => (None, PullResult::OldFormat),
+        let Remote::V2 { meta, state } = sync::open_remote(Some(&bytes), &password).map_err(from_sync)? else {
+            return Err(sync_err("oldFormat", "the store holds an old-format vault"));
+        };
+        self.update(|r| {
+            let mut sec = section(&r.local);
+            sec.insert("remote".into(), json!({"etag": etag.filter(|e| !e.is_empty()), "vector": state.vector, "version": meta.version}));
+            sec.remove("uploaded");
+            record(&mut sec, now, Ok("merged"));
+            r.local.insert(LOCAL_KEY.into(), Value::Object(sec));
+            r.state = state;
+            r.device_id = new_device_id();
+            Ok(())
         })
     }
 }
 
+enum Decision {
+    Refetch,
+    Unchanged,
+    Opened {
+        /// The replica's state with the remote merged in (`None` when there
+        /// was nothing to merge).
+        merged: Option<Box<State>>,
+        /// The remote's vector and `meta.version`, to cache with its ETag.
+        remote: Option<(Value, u64)>,
+        step: Step,
+    },
+}
+
+impl Vault {
+    /// The decision, without holding the replica lock during key derivation.
+    fn decide(
+        &self,
+        status: u16,
+        body: Vec<u8>,
+        device_name: Option<&str>,
+        app_version: &str,
+        allowed: Option<&str>,
+        now: i64,
+    ) -> Result<Decision, FfiError> {
+        let download = s3::classify_download(status, body).map_err(from_s3)?;
+        let (expected, device, password, sec) = {
+            let r = self.inner.lock().unwrap();
+            let sec = section(&r.local);
+            let pw = text(&sec, "masterPassword").ok_or_else(|| sync_err("config", "no master password"))?;
+            (r.state.clone(), r.device_id.clone(), Zeroizing::new(pw), sec)
+        };
+        let upload = upload_enabled(&sec);
+        let bytes = match download {
+            Download::Unchanged => {
+                let uploaded = sec.get("uploaded").and_then(Value::as_bool).unwrap_or(false);
+                return Ok(match remote_vector(&sec) {
+                    Some(v) if !uploaded && !(upload && !dominates(&v, &expected.vector)) => Decision::Unchanged,
+                    _ => Decision::Refetch,
+                });
+            }
+            Download::Missing => None,
+            Download::File(b) => Some(b),
+        };
+        let remote = sync::open_remote(bytes.as_deref(), &password).map_err(from_sync)?;
+        let info = match &remote {
+            Remote::V2 { meta, state } => Some((json!(state.vector), meta.version)),
+            _ => None,
+        };
+        let (merged, step) = if upload {
+            let meta = StepMeta { device_name, app_version, now_ms: now, allowed_deletions: allowed };
+            sync::step(&expected, &device, &remote, &password, &meta).map_err(from_sync)?
+        } else {
+            match &remote {
+                Remote::V2 { state, .. } => (sync::absorb(&expected, &device, state).map_err(from_sync)?, Step::InSync),
+                Remote::Missing => (expected, Step::NoFile),
+                Remote::V1 { .. } => (expected, Step::OldFormat),
+            }
+        };
+        let merged = matches!(remote, Remote::V2 { .. }).then(|| Box::new(merged));
+        Ok(Decision::Opened { merged, remote: info, step })
+    }
+}
+
+fn upload_enabled(sec: &Map<String, Value>) -> bool {
+    sec.get("upload").and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// The vector of the file last read from the store.
+fn remote_vector(sec: &Map<String, Value>) -> Option<BTreeMap<String, u64>> {
+    serde_json::from_value(sec.get("remote")?.get("vector")?.clone()).ok()
+}
+
+fn forget_remote(sec: &mut Map<String, Value>) {
+    sec.remove("remote");
+    sec.remove("etag");
+    sec.remove("uploaded");
+}
+
+fn record_of(d: &Deletion) -> DeletionRecord {
+    DeletionRecord { collection: d.collection.clone(), id: d.id.clone(), label: d.label.clone() }
+}
+
+fn http(req: s3::SignedRequest) -> HttpRequest {
+    HttpRequest {
+        method: req.method,
+        url: req.url,
+        headers: req.headers.into_iter().map(|(name, value)| HttpHeader { name, value }).collect(),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use yutty_vault::crdt::{Mutation, State, apply_batch};
-    use yutty_vault::replica::new_device_id;
-    use yutty_vault::sync::{UploadMeta, build_upload};
+    use yutty_vault::crdt::{Mutation, apply_batch};
+    use yutty_vault::sync::{UploadMeta, build_upload, open_remote};
 
     fn input(pw: PasswordChange) -> S3SettingsInput {
         S3SettingsInput {
@@ -332,12 +555,42 @@ mod tests {
         }
     }
 
-    #[test]
-    fn settings_requests_and_pulls() {
+    fn host(id: &str, label: &str) -> Mutation {
+        Mutation::EntityUpsert {
+            collection: "hosts".into(),
+            entity_id: id.into(),
+            value: json!({"label": label, "hostname": "h"}).as_object().unwrap().clone(),
+            position: Some(json!(0)),
+        }
+    }
+
+    fn desk_file(state: &State, version: u64) -> Vec<u8> {
+        let meta = UploadMeta { device_id: "desk", device_name: None, app_version: "t", previous_version: version, now_ms: 1 };
+        build_upload(state, "master", &meta).unwrap()
+    }
+
+    fn open(dir: &std::path::Path) -> std::sync::Arc<Vault> {
+        Vault::open(dir.join("vault.bin").to_string_lossy().into_owned(), vec![5u8; 32], "i".into()).unwrap()
+    }
+
+    fn step(v: &Vault, status: u16, body: Vec<u8>, etag: Option<&str>) -> Result<SyncStep, FfiError> {
+        v.s3_sync_step(status, body, etag.map(Into::into), Some("Phone".into()), "Yutty test".into(), None)
+    }
+
+    fn header<'a>(r: &'a HttpRequest, name: &str) -> Option<&'a str> {
+        r.headers.iter().find(|h| h.name == name).map(|h| h.value.as_str())
+    }
+
+    fn tempdir() -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("yutty-sync-{}", new_device_id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("vault.bin").to_string_lossy().into_owned();
-        let v = Vault::open(path.clone(), vec![5u8; 32], "i".into()).unwrap();
+        dir
+    }
+
+    #[test]
+    fn settings_requests_and_pulls() {
+        let dir = tempdir();
+        let v = open(&dir);
         assert!(!v.sync_status().configured);
         assert!(v.s3_download_request(false).is_err());
 
@@ -346,46 +599,139 @@ mod tests {
         assert!(s.has_secret && s.has_master_password && !s.has_session_token && s.prefix.as_deref() == Some("/team/"));
         let req = v.s3_download_request(false).unwrap();
         assert_eq!(req.url, "http://10.0.2.2:9000/vault/team/netcatty-vault.json");
-        assert!(req.headers.iter().any(|h| h.name == "authorization"));
+        assert!(header(&req, "authorization").is_some());
 
-        // A desktop file with one host.
-        let desk = apply_batch(&State::default(), "desk", 1, &[Mutation::EntityUpsert {
-            collection: "hosts".into(),
-            entity_id: "d1".into(),
-            value: json!({"label": "Desk", "hostname": "h"}).as_object().unwrap().clone(),
-            position: Some(json!(0)),
-        }]).unwrap();
-        let meta = UploadMeta { device_id: "desk", device_name: None, app_version: "t", previous_version: 0, now_ms: 1 };
-        let file = build_upload(&desk, "master", &meta).unwrap();
+        let desk = apply_batch(&State::default(), "desk", 1, &[host("d1", "Desk")]).unwrap();
+        let file = desk_file(&desk, 0);
 
-        assert_eq!(v.apply_s3_download(200, file.clone(), Some("\"e1\"".into())).unwrap(), PullResult::Merged { changed: true });
+        // Read-only by default: merges, never uploads.
+        assert!(!v.sync_status().upload_enabled);
+        let local = Mutation::SettingSet { path: vec!["mine".into()], value: json!(1) };
+        v.update(|r| {
+            r.state = apply_batch(&r.state, &r.device_id, 2, std::slice::from_ref(&local)).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert!(matches!(step(&v, 200, file.clone(), Some("\"e1\"")).unwrap(),
+            SyncStep::Done { result: PullResult::Merged { changed: true } }));
         assert_eq!(v.hosts()[0].label, "Desk");
         let st = v.sync_status();
-        assert_eq!((st.last_result.as_deref(), st.last_success_ms.is_some()), (Some("merged"), true));
+        assert_eq!((st.last_result.as_deref(), st.last_success_ms.is_some(), st.pending_changes), (Some("merged"), true, Some(true)));
         // The ETag is sent next time; a 304 changes nothing.
         let req = v.s3_download_request(false).unwrap();
-        assert!(req.headers.iter().any(|h| h.name == "if-none-match" && h.value == "\"e1\""));
-        assert!(!v.s3_download_request(true).unwrap().headers.iter().any(|h| h.name == "if-none-match"));
-        assert_eq!(v.apply_s3_download(304, vec![], None).unwrap(), PullResult::Unchanged);
+        assert_eq!(header(&req, "if-none-match"), Some("\"e1\""));
+        assert!(header(&v.s3_download_request(true).unwrap(), "if-none-match").is_none());
+        assert!(matches!(step(&v, 304, vec![], None).unwrap(), SyncStep::Done { result: PullResult::Unchanged }));
 
         // A wrong password is an error, recorded, and merges nothing.
         v.save_s3_settings(input(PasswordChange::Set { value: "nope".into() })).unwrap();
-        assert!(!v.s3_download_request(false).unwrap().headers.iter().any(|h| h.name == "if-none-match"));
-        let err = v.apply_s3_download(200, file, None).unwrap_err();
+        assert!(header(&v.s3_download_request(false).unwrap(), "if-none-match").is_none());
+        let err = step(&v, 200, file, None).unwrap_err();
         assert!(matches!(&err, FfiError::Sync { reason, .. } if reason == "password"), "{err:?}");
         let st = v.sync_status();
         assert_eq!((st.last_result.as_deref(), st.last_error_reason.as_deref()), (Some("error"), Some("password")));
         assert!(st.last_success_ms.is_some());
-        assert!(matches!(v.apply_s3_download(403, b"<Error><Message>denied</Message></Error>".to_vec(), None),
+        assert!(matches!(step(&v, 403, b"<Error><Message>denied</Message></Error>".to_vec(), None),
             Err(FfiError::Sync { reason, .. }) if reason == "credentials"));
-        assert_eq!(v.apply_s3_download(404, vec![], None).unwrap(), PullResult::NoFile);
+        assert!(matches!(step(&v, 404, vec![], None).unwrap(), SyncStep::Done { result: PullResult::NoFile }));
         drop(v);
 
         // Everything survives reopening; clearing forgets it.
-        let v = Vault::open(path, vec![5u8; 32], "i".into()).unwrap();
+        let v = open(&dir);
         assert!(v.sync_status().configured && v.hosts().len() == 1);
         v.clear_sync().unwrap();
         assert!(v.s3_settings().is_none() && v.hosts().len() == 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn write_back_round_trip() {
+        let dir = tempdir();
+        let v = open(&dir);
+        v.save_s3_settings(input(PasswordChange::Set { value: "master".into() })).unwrap();
+        v.set_sync_upload(true).unwrap();
+        let desk = apply_batch(&State::default(), "desk", 1, &[host("d1", "Desk")]).unwrap();
+        let mut store = desk_file(&desk, 0);
+
+        // First read: nothing of ours yet, in sync.
+        assert!(matches!(step(&v, 200, store.clone(), Some("\"e1\"")).unwrap(),
+            SyncStep::Done { result: PullResult::Merged { changed: true } }));
+        assert_eq!(v.sync_status().pending_changes, Some(false));
+        // An edit here: a 304 is not enough to build the upload.
+        let edit = Mutation::EntityFieldSet {
+            collection: "hosts".into(),
+            entity_id: "d1".into(),
+            field: "label".into(),
+            value: json!("Phone edit"),
+        };
+        v.update(|r| {
+            r.state = apply_batch(&r.state, &r.device_id, 2, std::slice::from_ref(&edit)).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(v.sync_status().pending_changes, Some(true));
+        assert!(matches!(step(&v, 304, vec![], None).unwrap(), SyncStep::Refetch));
+        let SyncStep::Upload { request, conditional, .. } = step(&v, 200, store.clone(), Some("\"e1\"")).unwrap() else { panic!() };
+        assert!(conditional && request.method == "PUT");
+        assert_eq!(header(&request, "if-match"), Some("\"e1\""));
+        // The desktop got there first: 412, retry with what it wrote.
+        assert_eq!(v.s3_upload_result(412, vec![], true).unwrap(), UploadOutcome::Retry);
+        let desk2 = apply_batch(&desk, "desk", 3, &[host("d2", "Desk 2")]).unwrap();
+        store = desk_file(&desk2, 1);
+        let SyncStep::Upload { body, .. } = step(&v, 200, store.clone(), Some("\"e2\"")).unwrap() else { panic!() };
+        // This store ignores If-Match.
+        assert_eq!(v.s3_upload_result(501, vec![], true).unwrap(), UploadOutcome::Retry);
+        let SyncStep::Upload { request, .. } = step(&v, 200, store.clone(), Some("\"e2\"")).unwrap() else { panic!() };
+        assert!(header(&request, "if-match").is_none());
+        assert_eq!(v.s3_upload_result(200, vec![], false).unwrap(), UploadOutcome::Stored);
+        store = body;
+        // Verification: a 304 is never trusted after an upload.
+        assert!(matches!(step(&v, 304, vec![], None).unwrap(), SyncStep::Refetch));
+        assert!(matches!(step(&v, 200, store.clone(), Some("\"e3\"")).unwrap(), SyncStep::Done { result: PullResult::Uploaded }));
+        let st = v.sync_status();
+        assert_eq!((st.last_result.as_deref(), st.pending_changes), (Some("uploaded"), Some(false)));
+        // The desktop sees both hosts and Yutty's label.
+        let Remote::V2 { state, meta } = open_remote(Some(&store), "master").unwrap() else { panic!() };
+        assert_eq!((meta.version, meta.device_name.as_deref()), (3, Some("Phone")));
+        let snap = yutty_vault::crdt::materialize_payload(&state, 0).unwrap();
+        let labels: Vec<&str> = snap["hosts"].as_array().unwrap().iter().map(|h| h["label"].as_str().unwrap()).collect();
+        assert_eq!(labels.len(), 2);
+        assert!(labels.contains(&"Phone edit") && labels.contains(&"Desk 2"), "{labels:?}");
+
+        // Never creates a file.
+        assert!(matches!(step(&v, 404, vec![], None).unwrap(), SyncStep::Done { result: PullResult::NoFile }));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn bulk_deletions_wait_for_the_user_and_lineage_breaks_can_be_adopted() {
+        let dir = tempdir();
+        let v = open(&dir);
+        v.save_s3_settings(input(PasswordChange::Set { value: "master".into() })).unwrap();
+        v.set_sync_upload(true).unwrap();
+        let hosts: Vec<Mutation> = (0..5).map(|i| host(&format!("h{i}"), &format!("Host {i}"))).collect();
+        let desk = apply_batch(&State::default(), "desk", 1, &hosts).unwrap();
+        let store = desk_file(&desk, 0);
+        step(&v, 200, store.clone(), None).unwrap();
+        for i in 0..4 {
+            v.delete_host(format!("h{i}")).unwrap();
+        }
+        let SyncStep::ConfirmDeletions { items, token } = step(&v, 200, store.clone(), None).unwrap() else { panic!() };
+        assert_eq!(items.len(), 4);
+        assert_eq!(v.sync_status().last_result.as_deref(), Some("confirm"));
+        let allowed = v.s3_sync_step(200, store.clone(), None, None, "t".into(), Some(token)).unwrap();
+        assert!(matches!(allowed, SyncStep::Upload { .. }));
+
+        // The desktop re-migrated: same device, counters restarted.
+        let other = apply_batch(&State::default(), "desk", 1, &[host("x", "New lineage")]).unwrap();
+        let foreign = desk_file(&other, 0);
+        let err = step(&v, 200, foreign.clone(), None).unwrap_err();
+        assert!(matches!(&err, FfiError::Sync { reason, .. } if reason == "lineage"), "{err:?}");
+        let old_device = v.inner.lock().unwrap().device_id.clone();
+        v.s3_adopt_remote(200, foreign.clone(), Some("\"e9\"".into())).unwrap();
+        assert_ne!(v.inner.lock().unwrap().device_id, old_device);
+        assert_eq!(v.hosts().iter().map(|h| h.label.as_str()).collect::<Vec<_>>(), vec!["New lineage"]);
+        assert!(matches!(step(&v, 200, foreign, None).unwrap(), SyncStep::Done { result: PullResult::Merged { changed: false } }));
         std::fs::remove_dir_all(dir).ok();
     }
 }

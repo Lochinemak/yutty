@@ -29,6 +29,7 @@ import xyz.n631023.yutty.ui.keychain.ImportKeyScreen
 import xyz.n631023.yutty.ui.keychain.KeychainScreen
 import xyz.n631023.yutty.ui.settings.LicensesScreen
 import xyz.n631023.yutty.ui.settings.SettingsScreen
+import xyz.n631023.yutty.ui.sync.DeletionConfirmationDialog
 import xyz.n631023.yutty.ui.sync.SyncScreen
 import xyz.n631023.yutty.ui.terminal.TerminalScreen
 
@@ -127,4 +128,5 @@ fun YuttyNavHost(graph: AppGraph) {
             )
         }
     }
+    DeletionConfirmationDialog(graph)
 }

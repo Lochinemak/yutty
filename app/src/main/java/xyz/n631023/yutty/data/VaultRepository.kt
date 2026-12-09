@@ -4,6 +4,10 @@ import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -79,12 +83,18 @@ class VaultRepository(private val vault: CompletableDeferred<Vault>, scope: Coro
     /** Rebuilds every list after a change made outside this class (a sync pull). */
     suspend fun reload() = withContext(Dispatchers.IO) { refresh(vault.await()) }
 
+    private val changes = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+
+    /** Fires after every local edit (not after sync merges). */
+    val localChanges: SharedFlow<Unit> = changes.asSharedFlow()
+
     private suspend fun <T> write(block: (Vault) -> T): T = withContext(Dispatchers.IO) {
         val v = vault.await()
         try {
             block(v)
         } finally {
             refresh(v)
+            changes.tryEmit(Unit)
         }
     }
 
