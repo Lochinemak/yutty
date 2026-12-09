@@ -30,6 +30,12 @@ pub struct HostView {
     pub password_elsewhere: bool,
     pub key_id: Option<String>,
     pub identity_id: Option<String>,
+    /// Labels of the jump hosts the host is reached through, closest
+    /// first (group defaults included). A hop that is gone shows its id.
+    pub jump_hosts: Vec<String>,
+    /// The proxy the connection starts with, for display: `SOCKS5
+    /// host:port`, `HTTP host:port`, `command`, or `missing`.
+    pub proxy: Option<String>,
 }
 
 fn s(o: &Map<String, Value>, k: &str) -> Option<String> {
@@ -52,6 +58,8 @@ fn view(o: &Map<String, Value>) -> Option<HostView> {
         password_elsewhere: password.as_deref().is_some_and(is_secret_placeholder),
         key_id: s(o, "identityFileId").filter(|k| !k.is_empty()),
         identity_id: s(o, "identityId").filter(|k| !k.is_empty()),
+        jump_hosts: Vec::new(),
+        proxy: None,
         id,
     })
 }
@@ -66,10 +74,35 @@ pub fn host_views(state: &State) -> Vec<HostView> {
         .map(|mut h| {
             if let Some(e) = crate::resolve::effective_host(&snapshot, &h.id) {
                 h.protocol = crate::resolve::transport(&e);
+                h.jump_hosts = crate::resolve::chain_ids(&e)
+                    .into_iter()
+                    .map(|id| {
+                        crate::resolve::effective_host(&snapshot, &id)
+                            .map(|j| crate::resolve::label_of(&j))
+                            .unwrap_or(id)
+                    })
+                    .collect();
+                h.proxy = proxy_note(&e);
             }
             h
         })
         .collect()
+}
+
+fn proxy_note(e: &Map<String, Value>) -> Option<String> {
+    let Some(c) = e.get("proxyConfig").and_then(Value::as_object) else {
+        let named = e.get("proxyProfileId").and_then(Value::as_str).is_some_and(|p| !p.is_empty());
+        return named.then(|| "missing".to_string());
+    };
+    let kind = match s(c, "type").as_deref() {
+        Some("command") => return Some("command".into()),
+        Some("http") => "HTTP",
+        Some("socks5") => "SOCKS5",
+        _ => "?",
+    };
+    let host = s(c, "host").unwrap_or_default();
+    let port = crate::resolve::valid_port(c.get("port")).map(|p| p.to_string()).unwrap_or_else(|| "?".into());
+    Some(format!("{kind} {}:{port}", crate::json::js_trim(&host)))
 }
 
 /// The materialized object of one present entity.

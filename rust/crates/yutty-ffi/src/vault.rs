@@ -35,6 +35,10 @@ pub struct HostRecord {
     pub has_key: bool,
     pub key_id: Option<String>,
     pub identity_id: Option<String>,
+    /// Jump hosts the connection goes through, closest first (labels).
+    pub jump_hosts: Vec<String>,
+    /// `SOCKS5 host:port`, `HTTP host:port`, `command` or `missing`.
+    pub proxy: Option<String>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -229,6 +233,8 @@ impl Vault {
         hosts::host_views(&r.state)
             .into_iter()
             .map(|h| HostRecord {
+                jump_hosts: h.jump_hosts,
+                proxy: h.proxy,
                 has_key: h.key_id.is_some(),
                 key_id: h.key_id,
                 identity_id: h.identity_id,
@@ -404,26 +410,58 @@ impl Vault {
         write_atomic(&self.path, &bytes)
     }
 
-    pub(crate) fn credentials(&self, host_id: &str) -> Result<HostCredentials, FfiError> {
-        let snapshot = {
-            let r = self.inner.lock().unwrap();
-            yutty_vault::crdt::materialize_payload(&r.state, 0).map_err(vault_err)?
-        };
-        let r = resolve::resolve(&snapshot, host_id).map_err(vault_err)?;
-        if r.needs_credentials {
-            return Err(FfiError::Vault { detail: "this host has no username, password or key saved".into() });
-        }
-        Ok(HostCredentials {
-            host: r.hostname,
-            port: r.port,
-            username: r.username,
-            method: r.method,
-            password: r.password.map(Zeroizing::new),
-            private_key: r.private_key.map(Zeroizing::new),
-            passphrase: r.passphrase.map(Zeroizing::new),
-            keepalive: r.keepalive_from_vault.then_some((r.keepalive_interval, r.keepalive_count_max)),
-        })
+    pub(crate) fn snapshot(&self) -> Result<serde_json::Map<String, serde_json::Value>, FfiError> {
+        let r = self.inner.lock().unwrap();
+        yutty_vault::crdt::materialize_payload(&r.state, 0).map_err(vault_err)
     }
+
+    /// The target alone. Refuses hosts behind a proxy or jump hosts.
+    #[cfg(test)]
+    pub(crate) fn credentials(&self, host_id: &str) -> Result<HostCredentials, FfiError> {
+        let r = resolve::resolve(&self.snapshot()?, host_id).map_err(vault_err)?;
+        host_credentials(r, None)
+    }
+
+    /// Every hop to `host_id` with its secrets, and the first hop's proxy.
+    pub(crate) fn route(&self, host_id: &str) -> Result<HostRoute, FfiError> {
+        let route = resolve::route(&self.snapshot()?, host_id).map_err(vault_err)?;
+        let total = route.hops.len();
+        let hops = route
+            .hops
+            .into_iter()
+            .enumerate()
+            .map(|(i, h)| host_credentials(h.resolved, (i + 1 < total).then_some(h.label)))
+            .collect::<Result<_, _>>()?;
+        Ok(HostRoute { hops, proxy: route.proxy })
+    }
+}
+
+/// `jump` names the hop when this is not the target.
+fn host_credentials(r: resolve::Resolved, jump: Option<String>) -> Result<HostCredentials, FfiError> {
+    if r.needs_credentials {
+        return Err(FfiError::Vault {
+            detail: match jump {
+                Some(j) => format!("jump host {j} has no username, password or key saved"),
+                None => "this host has no username, password or key saved".into(),
+            },
+        });
+    }
+    Ok(HostCredentials {
+        host: r.hostname,
+        port: r.port,
+        username: r.username,
+        method: r.method,
+        password: r.password.map(Zeroizing::new),
+        private_key: r.private_key.map(Zeroizing::new),
+        passphrase: r.passphrase.map(Zeroizing::new),
+        keepalive: r.keepalive_from_vault.then_some((r.keepalive_interval, r.keepalive_count_max)),
+    })
+}
+
+pub(crate) struct HostRoute {
+    /// Jump hosts first, the target last.
+    pub hops: Vec<HostCredentials>,
+    pub proxy: Option<resolve::Proxy>,
 }
 
 pub(crate) fn vault_err(e: impl std::fmt::Display) -> FfiError {

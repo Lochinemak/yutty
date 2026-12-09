@@ -15,7 +15,9 @@ import xyz.n631023.yutty.core.SecretKind
  * Turns the native core's prompt callbacks into a [PendingPrompt] the UI
  * shows, and suspends until the user answers it.
  */
-class PromptBroker(private val onStage: (ConnectStage) -> Unit) : Prompts {
+class PromptBroker(private val onStage: (ConnectStage, Hop?) -> Unit) : Prompts {
+    @Volatile private var hop: Hop? = null
+
     private val _prompt = MutableStateFlow<PendingPrompt?>(null)
     val prompt: StateFlow<PendingPrompt?> = _prompt.asStateFlow()
 
@@ -33,7 +35,11 @@ class PromptBroker(private val onStage: (ConnectStage) -> Unit) : Prompts {
         PendingPrompt.Interactive(name, instructions, prompts, it)
     }
 
-    override fun stage(stage: ConnectStage) = onStage(stage)
+    override fun stage(stage: ConnectStage) = onStage(stage, hop)
+
+    override fun hop(index: UInt, total: UInt, host: String) {
+        hop = Hop(index.toInt(), total.toInt(), host)
+    }
 
     /** Drops a question nobody will answer any more. */
     fun clear() {
@@ -59,5 +65,7 @@ fun FfiException.detailText(): String = when (this) {
     is FfiException.Vault -> detail
     is FfiException.Remote -> detail
     is FfiException.Sync -> detail
+    is FfiException.Proxy -> detail
+    is FfiException.JumpHost -> "$host: $detail"
     else -> message.orEmpty()
 }

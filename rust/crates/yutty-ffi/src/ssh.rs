@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use yutty_ssh::known_hosts::KnownHosts;
+use yutty_ssh::proxy::{ProxyKind, ProxySpec};
 use yutty_ssh::session::{self, Chunk, ConnectSpec, Connection, Credentials, Shell, ShellSpec};
 use zeroize::Zeroizing;
 
@@ -121,6 +122,9 @@ pub trait Prompts: Send + Sync {
         prompts: Vec<KiPrompt>,
     ) -> Option<Vec<String>>;
     fn stage(&self, stage: ConnectStage);
+    /// Before each hop of a route with jump hosts: `index` counts from 0,
+    /// the target is `total - 1`.
+    fn hop(&self, index: u32, total: u32, host: String);
 }
 
 /// The process-wide native core: owns on-disk state under `data_dir`.
@@ -175,7 +179,7 @@ impl Core {
             rows: request.rows,
             env: request.env.into_iter().map(|e| (e.name, e.value)).collect(),
         };
-        self.open_shell(spec, shell, prompts).await
+        self.open_shell(Route { hops: vec![spec], proxy: None }, shell, prompts).await
     }
 
     /// Connects to a saved host. Address, username and saved secrets are
@@ -187,14 +191,14 @@ impl Core {
         options: SessionOptions,
         prompts: Arc<dyn Prompts>,
     ) -> Result<Arc<SshSession>, FfiError> {
-        let spec = host_spec(&vault, &host_id, options.keepalive_secs, options.keepalive_max)?;
+        let route = host_route(&vault, &host_id, options.keepalive_secs, options.keepalive_max)?;
         let shell = ShellSpec {
             term: options.term,
             cols: options.cols,
             rows: options.rows,
             env: options.env.into_iter().map(|e| (e.name, e.value)).collect(),
         };
-        self.open_shell(spec, shell, prompts).await
+        self.open_shell(route, shell, prompts).await
     }
 
     /// Connects to a saved host and opens SFTP only, without a shell.
@@ -207,8 +211,8 @@ impl Core {
         keepalive_max: u32,
         prompts: Arc<dyn Prompts>,
     ) -> Result<Arc<SftpSession>, FfiError> {
-        let spec = host_spec(&vault, &host_id, keepalive_secs, keepalive_max)?;
-        let (conn, prompts) = self.connection(spec, prompts).await?;
+        let route = host_route(&vault, &host_id, keepalive_secs, keepalive_max)?;
+        let (conn, prompts) = self.connection(route, prompts).await?;
         prompts.stage(ConnectStage::OpeningShell);
         // On failure the connection is dropped with the future, which
         // disconnects it: nothing else holds it yet.
@@ -243,10 +247,33 @@ impl Core {
     }
 }
 
-/// Address, user, auth method, saved secrets and keepalive of a saved host.
-fn host_spec(vault: &Vault, host_id: &str, keepalive_secs: u32, keepalive_max: u32) -> Result<ConnectSpec, FfiError> {
-    let c = vault.credentials(host_id)?;
-    Ok(ConnectSpec {
+/// What [`Core::connection`] dials: hops closest first, the target last.
+pub(crate) struct Route {
+    pub hops: Vec<ConnectSpec>,
+    pub proxy: Option<ProxySpec>,
+}
+
+/// Address, user, auth method, saved secrets and keepalive of a saved
+/// host and of every jump host before it, and the proxy to dial through.
+pub(crate) fn host_route(vault: &Vault, host_id: &str, keepalive_secs: u32, keepalive_max: u32) -> Result<Route, FfiError> {
+    let r = vault.route(host_id)?;
+    Ok(Route {
+        hops: r.hops.into_iter().map(|c| hop_spec(c, keepalive_secs, keepalive_max)).collect(),
+        proxy: r.proxy.map(|p| ProxySpec {
+            kind: match p.kind {
+                yutty_vault::resolve::ProxyKind::Http => ProxyKind::Http,
+                yutty_vault::resolve::ProxyKind::Socks5 => ProxyKind::Socks5,
+            },
+            host: p.host,
+            port: p.port,
+            username: p.username,
+            password: p.password.map(Zeroizing::new),
+        }),
+    })
+}
+
+fn hop_spec(c: crate::vault::HostCredentials, keepalive_secs: u32, keepalive_max: u32) -> ConnectSpec {
+    ConnectSpec {
         host: c.host,
         port: c.port,
         username: c.username,
@@ -263,20 +290,21 @@ fn host_spec(vault: &Vault, host_id: &str, keepalive_secs: u32, keepalive_max: u
             (secs > 0).then(|| Duration::from_secs(secs.into()))
         },
         keepalive_max: c.keepalive.map_or(keepalive_max, |k| k.1) as usize,
-    })
+    }
 }
 
 impl Core {
     /// Connects and authenticates, saving any host key the user trusted.
-    async fn connection(
+    pub(crate) async fn connection(
         &self,
-        spec: ConnectSpec,
+        route: Route,
         prompts: Arc<dyn Prompts>,
     ) -> Result<(Connection, Arc<dyn Prompts>), FfiError> {
         let known_hosts = self.known_hosts.clone();
         let before = known_hosts.lock().unwrap().clone();
         let prompter = Arc::new(PromptBridge(prompts.clone()));
-        let result = on_runtime(session::connect(spec, known_hosts.clone(), prompter, now_ms())).await;
+        let result =
+            on_runtime(session::connect_route(route.hops, route.proxy, known_hosts.clone(), prompter, now_ms())).await;
 
         let after = known_hosts.lock().unwrap().clone();
         if after != before {
@@ -287,11 +315,11 @@ impl Core {
 
     async fn open_shell(
         &self,
-        spec: ConnectSpec,
+        route: Route,
         shell: ShellSpec,
         prompts: Arc<dyn Prompts>,
     ) -> Result<Arc<SshSession>, FfiError> {
-        let (conn, prompts) = self.connection(spec, prompts).await?;
+        let (conn, prompts) = self.connection(route, prompts).await?;
         prompts.stage(ConnectStage::OpeningShell);
         let shell = on_runtime(async move { conn.open_shell(&shell).await }).await?;
         prompts.stage(ConnectStage::Ready);
@@ -389,6 +417,10 @@ impl session::Prompter for PromptBridge {
             session::Stage::OpeningShell => ConnectStage::OpeningShell,
             session::Stage::Ready => ConnectStage::Ready,
         });
+    }
+
+    fn hop(&self, index: usize, total: usize, host: &str) {
+        self.0.hop(index as u32, total as u32, host.to_string());
     }
 }
 

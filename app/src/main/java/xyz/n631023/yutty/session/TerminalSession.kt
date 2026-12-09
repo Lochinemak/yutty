@@ -37,12 +37,19 @@ import xyz.n631023.yutty.data.TerminalPrefs
 
 @Immutable
 sealed interface SessionState {
-    data class Connecting(val stage: ConnectStage) : SessionState
+    /** [hop] is set on a route with jump hosts. */
+    data class Connecting(val stage: ConnectStage, val hop: Hop? = null) : SessionState
     data object Connected : SessionState
     data class Ended(val reason: EndReason, val detail: String? = null) : SessionState
 }
 
-enum class EndReason { Exited, Disconnected, Cancelled, HostKeyRejected, AuthFailed, Timeout, Network, Error }
+/** One step of a route through jump hosts; the target is `total - 1`. */
+@Immutable
+data class Hop(val index: Int, val total: Int, val hostname: String) {
+    val isJump: Boolean get() = index < total - 1
+}
+
+enum class EndReason { Exited, Disconnected, Cancelled, HostKeyRejected, AuthFailed, Timeout, Network, Proxy, JumpHost, Error }
 
 /** Something the connection is waiting on the user for. */
 sealed interface PendingPrompt {
@@ -75,8 +82,8 @@ class TerminalSession(
     private val _state = MutableStateFlow<SessionState>(SessionState.Connecting(ConnectStage.CONNECTING))
     val state: StateFlow<SessionState> = _state.asStateFlow()
 
-    private val prompts = PromptBroker { stage ->
-        if (_state.value is SessionState.Connecting) _state.value = SessionState.Connecting(stage)
+    private val prompts = PromptBroker { stage, hop ->
+        if (_state.value is SessionState.Connecting) _state.value = SessionState.Connecting(stage, hop)
     }
     val prompt: StateFlow<PendingPrompt?> = prompts.prompt
 
@@ -181,6 +188,8 @@ class TerminalSession(
             is FfiException.AuthFailed -> EndReason.AuthFailed
             is FfiException.Timeout -> EndReason.Timeout
             is FfiException.Network -> EndReason.Network
+            is FfiException.Proxy -> EndReason.Proxy
+            is FfiException.JumpHost -> EndReason.JumpHost
             else -> EndReason.Error
         }
     }

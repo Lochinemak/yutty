@@ -189,24 +189,46 @@ fn crdt_op(r: &Value) -> Result<Value, CrdtError> {
             serde_json::to_value(crdt::snapshot_mutations(obj("payload")?)?).map_err(|e| bad(&e.to_string()))
         }
         "resolve" => {
-            use yutty_vault::resolve::{self, Method, ResolveError};
+            use yutty_vault::resolve::{self, ResolveError};
             let host = r.get("hostId").and_then(Value::as_str).ok_or_else(|| bad("hostId"))?;
             Ok(match resolve::resolve(obj("snapshot")?, host) {
                 Err(ResolveError::NotFound) => json!({"refused": "notFound"}),
                 Err(ResolveError::Proxy) => json!({"refused": "proxy"}),
                 Err(ResolveError::JumpHosts) => json!({"refused": "jumpHosts"}),
                 Err(ResolveError::Unsupported(t)) => json!({"refused": t}),
-                Ok(c) => json!({
-                    "hostname": c.hostname,
-                    "port": c.port,
-                    "username": c.username,
-                    "method": match c.method { Method::Auto => "auto", Method::Password => "password", Method::Key => "key", Method::Certificate => "certificate" },
-                    "password": c.password,
-                    "privateKey": c.private_key,
-                    "passphrase": c.passphrase,
-                    "requiresMfa": c.requires_mfa,
-                    "needsCredentials": c.needs_credentials,
-                    "keepalive": [c.keepalive_interval, c.keepalive_count_max],
+                Err(e) => json!({"refused": e.to_string()}),
+                Ok(c) => resolved_json(&c),
+            })
+        }
+        "route" => {
+            use yutty_vault::resolve::{self, ProxyKind, ResolveError as E};
+            let host = r.get("hostId").and_then(Value::as_str).ok_or_else(|| bad("hostId"))?;
+            Ok(match resolve::route(obj("snapshot")?, host) {
+                Err(e) => json!({"refused": match e {
+                    E::NotFound => "notFound".to_string(),
+                    E::Unsupported(t) => t,
+                    E::ProxyMissing(_) => "proxyMissing".into(),
+                    E::ProxyIdentityMissing(_) => "proxyIdentityMissing".into(),
+                    E::ProxyIdentityIncomplete(_) => "proxyIdentityIncomplete".into(),
+                    E::ProxyUnreadable(_) => "proxyUnreadable".into(),
+                    E::ProxyIncomplete(_) => "proxyIncomplete".into(),
+                    E::ProxyCommand(_) => "proxyCommand".into(),
+                    E::JumpHostMissing(_) => "jumpHost".into(),
+                    E::Proxy | E::JumpHosts => unreachable!("route never refuses these"),
+                }}),
+                Ok(route) => json!({
+                    "hops": route.hops.iter().map(|h| {
+                        let mut v = resolved_json(&h.resolved);
+                        v["hostId"] = json!(h.host_id);
+                        v
+                    }).collect::<Vec<_>>(),
+                    "proxy": route.proxy.map(|p| json!({
+                        "type": match p.kind { ProxyKind::Http => "http", ProxyKind::Socks5 => "socks5" },
+                        "host": p.host,
+                        "port": p.port,
+                        "username": p.username,
+                        "password": p.password,
+                    })),
                 }),
             })
         }
@@ -283,4 +305,20 @@ fn crdt_op(r: &Value) -> Result<Value, CrdtError> {
         }
         other => Err(bad(other)),
     }
+}
+
+fn resolved_json(c: &yutty_vault::resolve::Resolved) -> Value {
+    use yutty_vault::resolve::Method;
+    json!({
+        "hostname": c.hostname,
+        "port": c.port,
+        "username": c.username,
+        "method": match c.method { Method::Auto => "auto", Method::Password => "password", Method::Key => "key", Method::Certificate => "certificate" },
+        "password": c.password,
+        "privateKey": c.private_key,
+        "passphrase": c.passphrase,
+        "requiresMfa": c.requires_mfa,
+        "needsCredentials": c.needs_credentials,
+        "keepalive": [c.keepalive_interval, c.keepalive_count_max],
+    })
 }

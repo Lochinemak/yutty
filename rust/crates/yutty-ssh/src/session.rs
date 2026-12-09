@@ -2,7 +2,9 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::future::Future;
 use std::time::Duration;
+use tokio::time::Instant;
 
 use async_trait::async_trait;
 use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
@@ -12,10 +14,13 @@ use tokio::sync::{Mutex, mpsc};
 use zeroize::Zeroizing;
 
 use crate::known_hosts::{HostKeyStatus, KnownHosts, PresentedKey};
+use crate::forward::RemoteForwards;
+use crate::proxy::{self, DialError, ProxySpec};
 
-/// How long to wait for TCP plus the SSH handshake.
+/// How long to wait for TCP (and the proxy) plus the SSH handshake, per
+/// hop. Time spent waiting on the user does not count (see [`PauseClock`]).
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-/// Upper bound for the whole authentication phase, prompts included.
+/// Upper bound for one hop's authentication, again not counting prompts.
 pub const AUTH_TIMEOUT: Duration = Duration::from_secs(120);
 /// Output is coalesced into chunks of at most this many bytes.
 pub const MAX_CHUNK: usize = 64 * 1024;
@@ -107,12 +112,137 @@ pub trait Prompter: Send + Sync {
         prompts: Vec<KiPrompt>,
     ) -> Option<Vec<String>>;
     fn stage(&self, stage: Stage);
+    /// A route with jump hosts reports each hop before dialing it:
+    /// `index` counts from 0, the target is `total - 1`.
+    fn hop(&self, _index: usize, _total: usize, _host: &str) {}
+}
+
+/// Pauses the connection timeouts while any prompt waits on the user,
+/// so a slow answer to "trust this host key?" is not a timeout.
+#[derive(Default)]
+pub(crate) struct PauseClock {
+    state: StdMutex<PauseState>,
+    changed: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct PauseState {
+    open: usize,
+    paused: Duration,
+    since: Option<Instant>,
+}
+
+impl PauseClock {
+    fn begin(&self) {
+        let mut st = self.state.lock().unwrap();
+        if st.open == 0 {
+            st.since = Some(Instant::now());
+        }
+        st.open += 1;
+        drop(st);
+        self.changed.notify_waiters();
+    }
+
+    fn end(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.open -= 1;
+        if st.open == 0
+            && let Some(since) = st.since.take()
+        {
+            st.paused += since.elapsed();
+        }
+        drop(st);
+        self.changed.notify_waiters();
+    }
+
+    /// Total time paused so far, and whether a prompt is open now.
+    fn paused(&self) -> (Duration, bool) {
+        let st = self.state.lock().unwrap();
+        (st.paused + st.since.map(|s| s.elapsed()).unwrap_or_default(), st.open > 0)
+    }
+
+    /// `fut` with a time limit that stands still while a prompt is open.
+    pub(crate) async fn timeout<F: Future>(&self, limit: Duration, fut: F) -> Result<F::Output, SshError> {
+        let start = Instant::now();
+        let (paused_at_start, _) = self.paused();
+        tokio::pin!(fut);
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let (paused, open) = self.paused();
+            let wake = start + limit + (paused - paused_at_start);
+            tokio::select! {
+                r = &mut fut => return Ok(r),
+                _ = changed => {}
+                _ = tokio::time::sleep_until(wake), if !open => {
+                    if !self.paused().1 {
+                        return Err(SshError::Timeout);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A prompter that pauses `clock` while any of its prompts is open.
+struct Timed {
+    inner: Arc<dyn Prompter>,
+    clock: Arc<PauseClock>,
+}
+
+/// Ends the pause even when the prompt's future is dropped mid-wait.
+struct Open<'a>(&'a PauseClock);
+
+impl<'a> Open<'a> {
+    fn new(c: &'a PauseClock) -> Self {
+        c.begin();
+        Open(c)
+    }
+}
+
+impl Drop for Open<'_> {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
+#[async_trait]
+impl Prompter for Timed {
+    async fn confirm_host_key(&self, prompt: HostKeyPrompt) -> bool {
+        let _open = Open::new(&self.clock);
+        self.inner.confirm_host_key(prompt).await
+    }
+    async fn secret(&self, kind: SecretKind, label: String) -> Option<Zeroizing<String>> {
+        let _open = Open::new(&self.clock);
+        self.inner.secret(kind, label).await
+    }
+    async fn keyboard_interactive(&self, name: String, instructions: String, prompts: Vec<KiPrompt>) -> Option<Vec<String>> {
+        let _open = Open::new(&self.clock);
+        self.inner.keyboard_interactive(name, instructions, prompts).await
+    }
+    fn stage(&self, stage: Stage) {
+        self.inner.stage(stage)
+    }
+    fn hop(&self, index: usize, total: usize, host: &str) {
+        self.inner.hop(index, total, host)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum SshError {
     #[error("could not connect: {0}")]
     Connect(String),
+    #[error("proxy: {0}")]
+    Proxy(String),
+    /// A jump host failed; `hop` counts from 0. The inner error says how.
+    #[error("jump host {host}: {source}")]
+    Hop {
+        hop: usize,
+        host: String,
+        #[source]
+        source: Box<SshError>,
+    },
     #[error("timed out")]
     Timeout,
     #[error("host key rejected")]
@@ -156,6 +286,10 @@ pub struct Connection {
 
 struct ConnInner {
     handle: client::Handle<Client>,
+    /// The jump hosts the target is reached through, closest first. They
+    /// live exactly as long as the target connection.
+    jumps: Vec<client::Handle<Client>>,
+    remote: Arc<RemoteForwards>,
     leases: AtomicUsize,
 }
 
@@ -184,12 +318,7 @@ impl Lease {
             return;
         }
         if self.conn.inner.leases.fetch_sub(1, Ordering::SeqCst) == 1 {
-            let _ = self
-                .conn
-                .inner
-                .handle
-                .disconnect(russh::Disconnect::ByApplication, "", "en")
-                .await;
+            self.conn.disconnect().await;
         }
     }
 }
@@ -215,6 +344,18 @@ impl Connection {
 
     pub(crate) fn lease(&self) -> Lease {
         Lease::new(self)
+    }
+
+    /// Closes the connection and its jump hosts now, whoever holds leases.
+    pub async fn disconnect(&self) {
+        let _ = self.inner.handle.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+        for jump in self.inner.jumps.iter().rev() {
+            let _ = jump.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+        }
+    }
+
+    pub(crate) fn remote_forwards(&self) -> &RemoteForwards {
+        &self.inner.remote
     }
 
     /// Opens an interactive shell with a PTY on this connection.
@@ -287,6 +428,70 @@ pub async fn connect(
     prompter: Arc<dyn Prompter>,
     now_ms: u64,
 ) -> Result<Connection, SshError> {
+    connect_route(vec![spec], None, known_hosts, prompter, now_ms).await
+}
+
+/// Connects to the last of `hops` through the ones before it (jump
+/// hosts, closest first), dialing the first through `proxy` if given.
+/// Every hop checks its own host key and authenticates on its own.
+pub async fn connect_route(
+    hops: Vec<ConnectSpec>,
+    proxy: Option<ProxySpec>,
+    known_hosts: Arc<StdMutex<KnownHosts>>,
+    prompter: Arc<dyn Prompter>,
+    now_ms: u64,
+) -> Result<Connection, SshError> {
+    assert!(!hops.is_empty(), "a route needs its target");
+    let clock = Arc::new(PauseClock::default());
+    let prompter: Arc<dyn Prompter> = Arc::new(Timed { inner: prompter, clock: clock.clone() });
+    let total = hops.len();
+    let mut jumps: Vec<client::Handle<Client>> = Vec::new();
+    let mut remote = None;
+    for (i, spec) in hops.into_iter().enumerate() {
+        if total > 1 {
+            prompter.hop(i, total, &spec.host);
+        }
+        let host = spec.host.clone();
+        let r = connect_hop(spec, i, proxy.as_ref(), jumps.last(), &known_hosts, &prompter, &clock, now_ms).await;
+        match r {
+            Ok((h, r)) => {
+                jumps.push(h);
+                remote = Some(r);
+            }
+            Err(e) => {
+                for j in jumps.iter().rev() {
+                    let _ = j.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+                }
+                return Err(if i + 1 < total {
+                    SshError::Hop { hop: i, host, source: Box::new(e) }
+                } else {
+                    e
+                });
+            }
+        }
+    }
+    let handle = jumps.pop().expect("the target was connected");
+    Ok(Connection {
+        inner: Arc::new(ConnInner {
+            handle,
+            jumps,
+            remote: remote.expect("the target was connected"),
+            leases: AtomicUsize::new(0),
+        }),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_hop(
+    spec: ConnectSpec,
+    index: usize,
+    proxy: Option<&ProxySpec>,
+    through: Option<&client::Handle<Client>>,
+    known_hosts: &Arc<StdMutex<KnownHosts>>,
+    prompter: &Arc<dyn Prompter>,
+    clock: &PauseClock,
+    now_ms: u64,
+) -> Result<(client::Handle<Client>, Arc<RemoteForwards>), SshError> {
     let mut config = client::Config {
         keepalive_interval: spec.keepalive_interval,
         keepalive_max: spec.keepalive_max,
@@ -300,47 +505,52 @@ pub async fn connect(
     let config = Arc::new(config);
 
     let verdict = Arc::new(StdMutex::new(None));
+    let remote = Arc::new(RemoteForwards::default());
     let client = Client {
         host: spec.host.clone(),
         port: spec.port,
-        known_hosts,
+        known_hosts: known_hosts.clone(),
         prompter: prompter.clone(),
         now_ms,
         verdict: verdict.clone(),
+        remote: remote.clone(),
     };
 
     prompter.stage(Stage::Connecting);
-    let addr = (spec.host.clone(), spec.port);
-    let connected =
-        tokio::time::timeout(CONNECT_TIMEOUT, client::connect(config, addr, client)).await;
-    let mut handle = match connected {
-        Err(_) => return Err(SshError::Timeout),
-        Ok(Ok(h)) => h,
-        Ok(Err(e)) => {
-            return Err(match verdict.lock().unwrap().take() {
+    let connected = clock
+        .timeout(CONNECT_TIMEOUT, async {
+            let stream: Box<dyn Io> = match through {
+                // Later hops: a direct-tcpip channel through the previous one.
+                Some(prev) => Box::new(
+                    prev.channel_open_direct_tcpip(spec.host.as_str(), spec.port as u32, "127.0.0.1", 0)
+                        .await
+                        .map_err(|e| SshError::Connect(e.to_string()))?
+                        .into_stream(),
+                ),
+                None => Box::new(
+                    proxy::dial(&spec.host, spec.port, if index == 0 { proxy } else { None })
+                        .await
+                        .map_err(|e| match e {
+                            DialError::Io(e) if proxy.is_none() => SshError::Connect(e.to_string()),
+                            e => SshError::Proxy(e.to_string()),
+                        })?,
+                ),
+            };
+            client::connect_stream(config, stream, client).await.map_err(|e| match verdict.lock().unwrap().take() {
                 Some(false) => SshError::HostKeyRejected,
                 _ => SshError::Connect(e.to_string()),
-            });
-        }
-    };
+            })
+        })
+        .await?;
+    let mut handle = connected?;
 
     prompter.stage(Stage::Authenticating);
-    match tokio::time::timeout(
-        AUTH_TIMEOUT,
-        authenticate(&mut handle, &spec, prompter.as_ref()),
-    )
-    .await
-    {
-        Err(_) => return Err(SshError::Timeout),
-        Ok(r) => r?,
-    }
-    Ok(Connection {
-        inner: Arc::new(ConnInner {
-            handle,
-            leases: AtomicUsize::new(0),
-        }),
-    })
+    clock.timeout(AUTH_TIMEOUT, authenticate(&mut handle, &spec, prompter.as_ref())).await??;
+    Ok((handle, remote))
 }
+
+trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Io for T {}
 
 /// [`connect`], then [`Connection::open_shell`].
 pub async fn connect_shell(
@@ -627,10 +837,25 @@ pub(crate) struct Client {
     now_ms: u64,
     /// `Some(false)` once the user rejected the key.
     verdict: Arc<StdMutex<Option<bool>>>,
+    remote: Arc<RemoteForwards>,
 }
 
 impl client::Handler for Client {
     type Error = russh::Error;
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        _connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.remote.open(channel, connected_port, reply, session);
+        Ok(())
+    }
 
     async fn check_server_key(
         &mut self,
@@ -675,5 +900,42 @@ impl client::Handler for Client {
                 .trust(&self.host, self.port, &presented, self.now_ms);
         }
         Ok(accepted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn open_prompts_stop_the_clock() {
+        let clock = PauseClock::default();
+        // 60 s waiting on the user, then 5 s of work: within 20 s.
+        let r = clock
+            .timeout(Duration::from_secs(20), async {
+                let open = Open::new(&clock);
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                drop(open);
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                42
+            })
+            .await;
+        assert_eq!(r.unwrap(), 42);
+
+        // Work before and after a prompt adds up: 15 s + 15 s is over.
+        let r = clock
+            .timeout(Duration::from_secs(20), async {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                let open = Open::new(&clock);
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                drop(open);
+                tokio::time::sleep(Duration::from_secs(15)).await;
+            })
+            .await;
+        assert!(matches!(r, Err(SshError::Timeout)));
+
+        // Nothing open: an ordinary timeout.
+        let r = clock.timeout(Duration::from_secs(20), tokio::time::sleep(Duration::from_secs(21))).await;
+        assert!(matches!(r, Err(SshError::Timeout)));
     }
 }

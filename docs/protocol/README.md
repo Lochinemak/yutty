@@ -47,6 +47,8 @@ desktop's v1 "smart merge" for non-convergent devices.
 | [mutations.md](mutations.md) | How a device writes: counters, `dotOrigins`, HLC tick, contexts; upsert/delete/settings/string entries; no-op suppression; snapshot-diff ("legacy") conversion. |
 | [materialize.md](materialize.md) | Deriving the plaintext snapshot from a state; ordering; settings assembly; envelope compaction (`materialized: true`) and hydration. |
 | [sync-cycle.md](sync-cycle.md) | The desktop's round trip as a contract for a foreign client; keys outside the CRDT; no-upload rule; verification; lineage/rollback hazards; per-provider independence; `meta` usage. |
+| [resolve.md](resolve.md) | From a saved host to the connection to open: group defaults, identities and keys, auth method, placeholders, keepalive, proxies and jump hosts. |
+| [forwarding.md](forwarding.md) | Port-forwarding rules as saved, how Yutty dials proxies and chains jump hosts, and how it runs local, remote and dynamic forwards. |
 
 Each document ends with an "Edge cases & test ideas" section listing inputs to
 run against the desktop oracle.

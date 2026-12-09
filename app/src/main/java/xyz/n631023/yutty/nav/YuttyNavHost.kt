@@ -17,6 +17,7 @@ import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
 import androidx.navigation3.ui.NavDisplay
 import xyz.n631023.yutty.AppGraph
 import xyz.n631023.yutty.dev.DevRoot
+import xyz.n631023.yutty.ui.forwarding.ForwardingScreen
 import xyz.n631023.yutty.ui.files.FilesScreen
 import xyz.n631023.yutty.ui.common.EmphasizedAccelerate
 import xyz.n631023.yutty.ui.common.EmphasizedDecelerate
@@ -79,6 +80,7 @@ fun YuttyNavHost(graph: AppGraph) {
                             onSettings = { backStack.add(SettingsRoute) },
                             onKeychain = { backStack.add(KeychainRoute) },
                             onSyncSettings = { backStack.add(SyncRoute) },
+                            onForwarding = { backStack.add(ForwardingRoute) },
                         )
                     }
                     entry<EditHostRoute> { key ->
@@ -99,6 +101,7 @@ fun YuttyNavHost(graph: AppGraph) {
                         )
                     }
                     entry<SyncRoute> { SyncScreen(graph = graph, onBack = pop) }
+                    entry<ForwardingRoute> { ForwardingScreen(graph = graph, onBack = pop) }
                     entry<ImportKeyRoute> { ImportKeyScreen(graph = graph, onDone = pop) }
                     entry<EditIdentityRoute> { key ->
                         IdentityEditScreen(

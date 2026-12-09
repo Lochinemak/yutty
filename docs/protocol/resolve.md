@@ -214,19 +214,21 @@ being inherited (oracle-confirmed).
 
 ### 3.6 Proxy
 
-Proxy handling is outside the minimum subset (§12), but it decides whether a
-connection goes direct, so Yutty must at least detect it.
+Yutty dials HTTP CONNECT and SOCKS5 proxies (forwarding.md §2). Which proxy
+a connection uses, and when it is refused, is decided here and in §9.
 
 * `proxyProfileId` from the group is inherited only when the host has no
   `proxyConfig` and the group value is truthy. `proxyConfig` from the group is
   inherited only when the host has no `proxyProfileId` at all
-  (`:305-308`).
+  (`:305-308`). "Has" means the key is present with any value, `""` and
+  `null` included: the desktop tests `!== undefined`.
 * A host with `directProxy === true` drops every proxy, whether its own,
   inherited from a group, or the global default (`:323`).
 * Otherwise, when there is still no proxy, the global default
   `settings.defaultProxyProfileId` applies. The value is trimmed, and `""`
   means none (`domain/groupConfig.ts:324-327`,
-  `application/syncPayload.ts:600-603`, `:918-923`).
+  `application/syncPayload.ts:600-603`, `:918-923`). A default that names no
+  saved profile is ignored, not refused (`domain/groupConfig.ts:64-76`).
 * `proxyProfileId` is then expanded into `proxyConfig` from `proxyProfiles`
   (`domain/proxyProfiles.ts:204-215`). A profile ID that refers to no profile
   stays unexpanded, and the desktop refuses to connect ("saved proxy is
@@ -480,6 +482,41 @@ client outward. Each hop is a vault host resolved independently with its
 * A hop whose saved credentials are placeholders and has nothing else usable
   aborts the connection with an error. There is no prompt.
 
+### 9.1 Proxies on a route
+
+Before dialing, the desktop checks the proxy setting of the target and of
+every hop, whether or not that setting will be used, in this order
+(`createTerminalSessionStarters.ts:305-460`). The first failure refuses the
+connection:
+
+1. Every hop exists and can serve as one (above).
+2. The target, then every hop: a `proxyProfileId` that did not expand into a
+   `proxyConfig` (§3.6) means "saved proxy missing".
+3. The target, then every hop: a `proxyConfig.identityId` that names no
+   identity means "proxy identity missing".
+4. The target, then every hop: that identity has an empty (trimmed) username
+   or an empty password means "proxy identity incomplete". A placeholder
+   password counts as present here.
+
+Then the proxy is chosen. Only the **first** hop (the target itself when
+there are no hops) is dialed through a proxy; later hops are reached over a
+`direct-tcpip` channel of the previous one and never use one:
+
+* the first jump host's own `proxyConfig`, if it is complete (`host` non-empty
+  after trimming and `port` an integer 1..65535; for `type: "command"`, a
+  non-empty `command`);
+* otherwise the target's `proxyConfig`, whatever its state.
+
+The chosen proxy's credentials come from its identity when `identityId` is
+set, otherwise from the config itself. A username with a placeholder
+password means "proxy password unreadable" and refuses.
+
+Yutty then refuses what the desktop would hand to its dialer but Yutty cannot
+dial: `type: "command"` (Android cannot run a proxy command) and a chosen
+proxy that is incomplete or of an unknown type (the desktop's dialer would
+fail on it). conformance/route.test.ts checks all of this against the
+desktop's own functions on random vaults.
+
 ## 10. Worked example (oracle output)
 
 ```
@@ -567,9 +604,8 @@ repository.
    `settings.terminalSettings`, then 30/10. Timeouts 20 s/120 s.
 10. §9: resolve each hop independently, and refuse on a missing hop or one
     that is not SSH.
-11. Proxy: if the effective host ends up with any `proxyConfig`/`proxyProfileId`
-    (including the global default) and Yutty cannot honour it, refuse or warn.
-    It MUST NOT silently connect direct.
+11. Proxy: §3.6 and §9.1. When the effective host ends up with a proxy that
+    Yutty cannot honour, refuse. It MUST NOT silently connect direct.
 
 **Ignore at connect time, but preserve untouched**: `identityFilePaths`,
 reference keys' `filePath`, `useSshAgent`, `identityAgent`,

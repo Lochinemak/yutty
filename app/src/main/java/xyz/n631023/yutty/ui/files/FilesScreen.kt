@@ -100,6 +100,10 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.launch
+import xyz.n631023.yutty.data.HostSummary
+import xyz.n631023.yutty.ui.common.endText
+import xyz.n631023.yutty.ui.common.hopText
+import xyz.n631023.yutty.ui.common.stageText
 import xyz.n631023.yutty.AppGraph
 import xyz.n631023.yutty.R
 import xyz.n631023.yutty.core.ConnectStage
@@ -265,6 +269,7 @@ fun FilesScreen(graph: AppGraph, sessionId: String, onExit: () -> Unit, onReopen
                 } else {
                     StatusPane(
                         state = state,
+                        host = session.host,
                         onReconnect = { onReopen(graph.sessions.openFiles(session.host).id) },
                         onClose = onExit,
                     )
@@ -586,25 +591,19 @@ private fun statusText(s: TransferStatus): String = when (s) {
 }
 
 @Composable
-private fun StatusPane(state: SessionState, onReconnect: () -> Unit, onClose: () -> Unit) {
+private fun StatusPane(state: SessionState, host: HostSummary, onReconnect: () -> Unit, onClose: () -> Unit) {
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
             when (state) {
                 is SessionState.Connecting -> {
                     CircularProgressIndicator()
-                    Text(
-                        stringResource(
-                            when (state.stage) {
-                                ConnectStage.CONNECTING -> R.string.stage_connecting
-                                ConnectStage.HANDSHAKE -> R.string.stage_handshake
-                                ConnectStage.AUTHENTICATING -> R.string.stage_authenticating
-                                ConnectStage.OPENING_SHELL, ConnectStage.READY -> R.string.files_stage_opening
-                            },
-                        ),
-                    )
+                    hopText(state.hop, host)?.let {
+                        Text(it, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                    }
+                    Text(stageText(state.stage, opening = R.string.files_stage_opening))
                 }
                 is SessionState.Ended -> {
-                    Text(endText(state), style = MaterialTheme.typography.titleMedium)
+                    Text(endText(state, exitCode = false), style = MaterialTheme.typography.titleMedium)
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         OutlinedButton(onClick = onClose) { Text(stringResource(R.string.close)) }
                         Button(onClick = onReconnect) { Text(stringResource(R.string.reconnect)) }
@@ -616,16 +615,6 @@ private fun StatusPane(state: SessionState, onReconnect: () -> Unit, onClose: ()
     }
 }
 
-@Composable
-private fun endText(s: SessionState.Ended): String = when (s.reason) {
-    EndReason.Exited, EndReason.Disconnected -> stringResource(R.string.ended_disconnected)
-    EndReason.Cancelled -> stringResource(R.string.ended_cancelled)
-    EndReason.HostKeyRejected -> stringResource(R.string.ended_host_key)
-    EndReason.AuthFailed -> stringResource(R.string.ended_auth)
-    EndReason.Timeout -> stringResource(R.string.ended_timeout)
-    EndReason.Network -> stringResource(R.string.ended_network, s.detail.orEmpty())
-    EndReason.Error -> stringResource(R.string.ended_error, s.detail.orEmpty())
-}
 
 @Composable
 private fun Centered(text: String) {

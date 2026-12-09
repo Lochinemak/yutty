@@ -252,4 +252,33 @@
     <plurals name="files_notify_failed">
         <item quantity="other">%d 项传输失败</item>
     </plurals>
+    <string name="ended_proxy">代理失败：%1$s</string>
+    <string name="ended_jump_host">跳板机失败：%1$s</string>
+    <string name="stage_jump_host">跳板机 %1$d / %2$d：%3$s</string>
+    <string name="stage_target">目标：%1$s</string>
+    <string name="route_via">经 %1$s</string>
+    <string name="route_proxy">代理 %1$s</string>
+    <string name="route_proxy_missing">保存的代理已不存在</string>
+    <string name="route_proxy_command">代理命令（不支持）</string>
+    <string name="edit_route">连接路径</string>
+    <string name="edit_route_jump_hosts">跳板机：%1$s</string>
+    <string name="edit_route_proxy">代理：%1$s</string>
+    <string name="edit_route_read_only">跳板机和代理在桌面端设置。</string>
+    <string name="forwarding_title">端口转发</string>
+    <string name="forwarding_empty">还没有转发规则。在桌面端创建后会同步过来。</string>
+    <string name="forwarding_read_only">规则在桌面端编辑。每条规则在手机上使用独立的连接运行。</string>
+    <string name="forwarding_no_host">没有主机</string>
+    <string name="forwarding_host_unsupported">该主机使用 %1$s，不是 SSH</string>
+    <string name="forwarding_starting">正在启动转发…</string>
+    <string name="forwarding_listening">正在监听端口 %1$d</string>
+    <string name="forwarding_listening_remote">服务器正在监听端口 %1$d</string>
+    <string name="forwarding_retrying">连接断开，正在重试（%1$d/%2$d）…</string>
+    <string name="forwarding_problem_type">未知的规则类型</string>
+    <string name="forwarding_problem_local_port">端口无效</string>
+    <string name="forwarding_problem_remote_host">没有目标主机</string>
+    <string name="forwarding_problem_remote_port">目标端口无效</string>
+    <string name="forwarding_problem_host">对应的主机已不存在</string>
+    <plurals name="forwarding_connections">
+        <item quantity="other">%d 个连接</item>
+    </plurals>
 </resources>

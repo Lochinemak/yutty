@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Yutty</string>
+    <string name="app_name" translatable="false">Yutty</string>
     <string name="channel_sessions">Active sessions</string>
     <plurals name="sessions_active">
         <item quantity="one">%d session connected</item>
@@ -258,5 +258,35 @@
     <plurals name="files_notify_failed">
         <item quantity="one">%d transfer failed</item>
         <item quantity="other">%d transfers failed</item>
+    </plurals>
+    <string name="ended_proxy">Proxy failed: %1$s</string>
+    <string name="ended_jump_host">Jump host failed: %1$s</string>
+    <string name="stage_jump_host">Jump host %1$d of %2$d: %3$s</string>
+    <string name="stage_target">Target: %1$s</string>
+    <string name="route_via">via %1$s</string>
+    <string name="route_proxy">proxy %1$s</string>
+    <string name="route_proxy_missing">saved proxy missing</string>
+    <string name="route_proxy_command">proxy command (not supported)</string>
+    <string name="edit_route">Connection route</string>
+    <string name="edit_route_jump_hosts">Jump hosts: %1$s</string>
+    <string name="edit_route_proxy">Proxy: %1$s</string>
+    <string name="edit_route_read_only">Jump hosts and proxies are set on the desktop.</string>
+    <string name="forwarding_title">Port forwarding</string>
+    <string name="forwarding_empty">No forwarding rules yet. Create them on the desktop; they sync here.</string>
+    <string name="forwarding_read_only">Rules are edited on the desktop. Each one runs here on a connection of its own.</string>
+    <string name="forwarding_no_host">No host</string>
+    <string name="forwarding_host_unsupported">The host uses %1$s, not SSH</string>
+    <string name="forwarding_starting">Starting forward…</string>
+    <string name="forwarding_listening">Listening on port %1$d</string>
+    <string name="forwarding_listening_remote">Server listening on port %1$d</string>
+    <string name="forwarding_retrying">Connection lost, retrying (%1$d/%2$d)…</string>
+    <string name="forwarding_problem_type">Unknown rule type</string>
+    <string name="forwarding_problem_local_port">The port is not valid</string>
+    <string name="forwarding_problem_remote_host">No destination host</string>
+    <string name="forwarding_problem_remote_port">The destination port is not valid</string>
+    <string name="forwarding_problem_host">Its host is missing</string>
+    <plurals name="forwarding_connections">
+        <item quantity="one">%d connection</item>
+        <item quantity="other">%d connections</item>
     </plurals>
 </resources>

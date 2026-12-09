@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import xyz.n631023.yutty.core.Core
 import xyz.n631023.yutty.core.Vault
+import xyz.n631023.yutty.data.ForwardRule
 import xyz.n631023.yutty.data.HostSummary
 import xyz.n631023.yutty.data.TerminalPrefs
 
@@ -91,6 +92,33 @@ class SessionRegistry(
 
     fun findFiles(id: String): FileSession? = _files.value.firstOrNull { it.id == id }
 
+    private val _forwards = MutableStateFlow<Map<String, ForwardSession>>(emptyMap())
+
+    /** Running (or most recently run) forwards, by rule id. */
+    val forwards: StateFlow<Map<String, ForwardSession>> = _forwards.asStateFlow()
+
+    /** Starts [rule] on a connection of its own, unless it is already running. */
+    fun startForward(rule: ForwardRule, host: HostSummary?): ForwardSession {
+        _forwards.value[rule.id]?.takeIf { it.state.value.live }?.let { return it }
+        val session = ForwardSession(
+            rule = rule,
+            host = host,
+            core = core,
+            vault = vault,
+            prefs = prefs(),
+            parent = scope,
+            onChanged = { refreshService() },
+        )
+        _forwards.update { it + (rule.id to session) }
+        session.start()
+        refreshService()
+        return session
+    }
+
+    fun stopForward(ruleId: String) {
+        _forwards.value[ruleId]?.stop()
+    }
+
     /** Disconnects (if needed) and removes the tab. */
     fun close(id: String) {
         val s = find(id) ?: return
@@ -100,10 +128,11 @@ class SessionRegistry(
         refreshService()
     }
 
-    /** Terminals and file browsers still connected (or still transferring). */
+    /** Terminals, file browsers (connected or transferring) and forwards. */
     val liveCount: Int
         get() = _sessions.value.count { it.state.value !is SessionState.Ended } +
-            _files.value.count { it.state.value !is SessionState.Ended || it.busy }
+            _files.value.count { it.state.value !is SessionState.Ended || it.busy } +
+            _forwards.value.values.count { it.state.value.live }
 
     private fun refreshService() {
         val intent = Intent(context, SessionService::class.java)

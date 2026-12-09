@@ -10,6 +10,10 @@
 //! Commands: `help`, `colors`, `flood`, `keys` (alternate screen showing the
 //! escape sequences of keys pressed; `q` to leave), `exit`.
 //!
+//! Port forwarding is allowed to and from loopback only: `direct-tcpip`
+//! connects to 127.0.0.1 / ::1 / localhost, and `tcpip-forward` always
+//! listens on 127.0.0.1, whatever address the client asked for.
+//!
 //! SFTP is off unless `YUTTY_SFTP_ROOT` names a directory. Then the `sftp`
 //! subsystem runs OpenSSH's `sftp-server` starting in that directory. It is
 //! NOT a chroot: the client can reach anything your user can, so only point
@@ -71,7 +75,10 @@ impl server::Server for Dev {
     type Handler = Conn;
     fn new_client(&mut self, peer: Option<std::net::SocketAddr>) -> Conn {
         eprintln!("connection from {peer:?}");
-        Conn { authorized: self.authorized.clone(), sftp_root: self.sftp_root.clone(), ..Conn::default() }
+        let mut c = Conn::default();
+        c.authorized = self.authorized.clone();
+        c.sftp_root = self.sftp_root.clone();
+        c
     }
 }
 
@@ -87,6 +94,18 @@ struct Conn {
     /// Channels piped to sftp-server. russh also hands their bytes to
     /// `data()`, which must not treat them as shell input.
     sftp: HashSet<ChannelId>,
+    /// Forwarding channels: bytes on them are not shell input either.
+    tunnels: Arc<std::sync::Mutex<HashSet<ChannelId>>>,
+    /// Remote-forward listeners by port; closed on cancel or disconnect.
+    listeners: HashMap<u32, tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        for (_, l) in self.listeners.drain() {
+            l.abort();
+        }
+    }
 }
 
 const PROMPT: &str = "\x1b[1;32mdemo@yutty-dev\x1b[0m:\x1b[1;34m~\x1b[0m$ ";
@@ -113,6 +132,74 @@ impl server::Handler for Conn {
         self.channels.insert(c.id(), c);
         reply.accept().await;
         Ok(())
+    }
+
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        host: &str,
+        port: u32,
+        _oa: &str,
+        _op: u32,
+        reply: server::ChannelOpenHandle,
+        _s: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let loopback = matches!(host, "127.0.0.1" | "::1" | "localhost");
+        eprintln!("direct-tcpip to {host}:{port}{}", if loopback { "" } else { " refused (not loopback)" });
+        if !loopback {
+            reply.reject(russh::ChannelOpenFailure::AdministrativelyProhibited).await;
+            return Ok(());
+        }
+        self.tunnels.lock().unwrap().insert(channel.id());
+        let target = (host.to_string(), port as u16);
+        tokio::spawn(async move {
+            match tokio::net::TcpStream::connect(target).await {
+                Ok(mut sock) => {
+                    reply.accept().await;
+                    let mut stream = channel.into_stream();
+                    let _ = tokio::io::copy_bidirectional(&mut sock, &mut stream).await;
+                }
+                Err(_) => reply.reject(russh::ChannelOpenFailure::ConnectFailed).await,
+            }
+        });
+        Ok(())
+    }
+
+    async fn tcpip_forward(&mut self, address: &str, port: &mut u32, s: &mut Session) -> Result<bool, Self::Error> {
+        let Ok(listener) = TcpListener::bind(("127.0.0.1", *port as u16)).await else {
+            eprintln!("tcpip-forward {address}:{port} refused (port taken)");
+            return Ok(false);
+        };
+        *port = listener.local_addr().unwrap().port() as u32;
+        eprintln!("tcpip-forward: listening on 127.0.0.1:{port} (asked for {address})");
+        let (asked, bound) = (address.to_string(), *port);
+        let handle = s.handle();
+        let tunnels = self.tunnels.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((mut sock, peer)) = listener.accept().await {
+                let handle = handle.clone();
+                let asked = asked.clone();
+                let tunnels = tunnels.clone();
+                tokio::spawn(async move {
+                    let Ok(ch) = handle
+                        .channel_open_forwarded_tcpip(asked, bound, peer.ip().to_string(), peer.port() as u32)
+                        .await
+                    else {
+                        return;
+                    };
+                    tunnels.lock().unwrap().insert(ch.id());
+                    let mut stream = ch.into_stream();
+                    let _ = tokio::io::copy_bidirectional(&mut sock, &mut stream).await;
+                });
+            }
+        });
+        self.listeners.insert(bound, task);
+        Ok(true)
+    }
+
+    async fn cancel_tcpip_forward(&mut self, _address: &str, port: u32, _s: &mut Session) -> Result<bool, Self::Error> {
+        eprintln!("cancel tcpip-forward on port {port}");
+        Ok(self.listeners.remove(&port).map(|l| l.abort()).is_some())
     }
 
     async fn subsystem_request(&mut self, ch: ChannelId, name: &str, s: &mut Session) -> Result<(), Self::Error> {
@@ -207,7 +294,7 @@ impl server::Handler for Conn {
     }
 
     async fn data(&mut self, ch: ChannelId, data: &[u8], s: &mut Session) -> Result<(), Self::Error> {
-        if self.sftp.contains(&ch) {
+        if self.sftp.contains(&ch) || self.tunnels.lock().unwrap().contains(&ch) {
             return Ok(());
         }
         if self.keys_mode {

@@ -9,10 +9,12 @@ use std::time::Duration;
 
 use tokio::runtime::Runtime;
 
+mod forward;
 mod sftp;
 mod ssh;
 mod sync;
 mod vault;
+pub use forward::*;
 pub use sftp::*;
 pub use ssh::*;
 pub use vault::*;
@@ -53,6 +55,12 @@ pub enum FfiError {
     Protocol { detail: String },
     #[error("timed out")]
     Timeout,
+    /// The proxy could not be reached, or refused.
+    #[error("proxy: {detail}")]
+    Proxy { detail: String },
+    /// A jump host failed for a reason other than cancel or host key.
+    #[error("jump host {host}: {detail}")]
+    JumpHost { host: String, detail: String },
     #[error("host key rejected")]
     HostKeyRejected,
     #[error("authentication failed")]
@@ -88,6 +96,14 @@ impl From<yutty_ssh::session::SshError> for FfiError {
         use yutty_ssh::session::SshError as E;
         match e {
             E::Connect(d) => FfiError::Network { detail: d },
+            E::Proxy(d) => FfiError::Proxy { detail: d },
+            E::Hop { host, source, .. } => match *source {
+                // The user's own answers keep their meaning.
+                E::Cancelled => FfiError::Cancelled,
+                E::HostKeyRejected => FfiError::HostKeyRejected,
+                E::Proxy(d) => FfiError::Proxy { detail: d },
+                other => FfiError::JumpHost { host, detail: other.to_string() },
+            },
             E::Timeout => FfiError::Timeout,
             E::HostKeyRejected => FfiError::HostKeyRejected,
             E::AuthFailed => FfiError::AuthFailed,

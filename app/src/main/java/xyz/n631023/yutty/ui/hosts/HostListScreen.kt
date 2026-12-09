@@ -91,6 +91,7 @@ import xyz.n631023.yutty.R
 import xyz.n631023.yutty.data.HostSummary
 import xyz.n631023.yutty.session.SessionState
 import xyz.n631023.yutty.session.TerminalSession
+import xyz.n631023.yutty.ui.common.routeText
 import xyz.n631023.yutty.ui.common.sharedHostElement
 import xyz.n631023.yutty.ui.files.FileIcons
 
@@ -161,6 +162,7 @@ fun HostListScreen(
     onSettings: () -> Unit,
     onKeychain: () -> Unit,
     onSyncSettings: () -> Unit,
+    onForwarding: () -> Unit,
     vm: HostListViewModel = viewModel { HostListViewModel(graph) },
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
@@ -211,6 +213,9 @@ fun HostListScreen(
             TopAppBar(
                 title = { Text(stringResource(R.string.hosts_title)) },
                 actions = {
+                    IconButton(onClick = onForwarding) {
+                        Icon(FileIcons.Forwarding, contentDescription = stringResource(R.string.forwarding_title))
+                    }
                     IconButton(onClick = onKeychain) {
                         Icon(Icons.Filled.Lock, contentDescription = stringResource(R.string.keychain_title))
                     }
@@ -338,6 +343,15 @@ private fun HostRow(host: HostSummary, onClick: () -> Unit, onFiles: () -> Unit,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            routeText(host)?.let {
+                Text(
+                    it,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
         if (host.supported) {
             IconButton(onClick = onFiles) {

@@ -30,6 +30,7 @@ class AppGraph(context: Context, scope: CoroutineScope) {
     private val repository = VaultRepository(vault, scope)
     val hosts: HostRepository = repository
     val keychain: Keychain = repository
+    val forwardingRules = repository.forwardingRules
     val sync = SyncRepository(
         vault,
         repository,

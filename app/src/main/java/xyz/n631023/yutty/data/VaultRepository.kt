@@ -36,6 +36,10 @@ class VaultRepository(private val vault: CompletableDeferred<Vault>, scope: Coro
     override val hosts: StateFlow<List<HostSummary>> = hostState.asStateFlow()
     override val keys: StateFlow<List<KeySummary>> = keyState.asStateFlow()
     override val identities: StateFlow<List<IdentitySummary>> = identityState.asStateFlow()
+    private val ruleState = MutableStateFlow<List<ForwardRule>>(emptyList())
+
+    /** The desktop's port-forwarding rules. Read-only on the phone. */
+    val forwardingRules: StateFlow<List<ForwardRule>> = ruleState.asStateFlow()
 
     init {
         scope.launch(Dispatchers.IO) {
@@ -51,6 +55,7 @@ class VaultRepository(private val vault: CompletableDeferred<Vault>, scope: Coro
 
     private fun refresh(v: Vault) {
         hostState.value = v.hosts().map { it.toSummary() }
+        ruleState.value = v.forwardingRules().map { it.toRule() }
         keyState.value = v.keys().map {
             KeySummary(
                 id = it.id,
@@ -244,6 +249,8 @@ class VaultRepository(private val vault: CompletableDeferred<Vault>, scope: Coro
             authMode = if (identityId != null) AuthMode.Identity else authMode(authMethod),
             hasPassword = hasPassword,
             hasKey = hasKey,
+            jumpHosts = jumpHosts,
+            proxy = proxy,
         )
     }
 }

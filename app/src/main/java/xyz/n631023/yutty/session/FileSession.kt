@@ -166,8 +166,8 @@ class FileSession(
     private val _state = MutableStateFlow<SessionState>(SessionState.Connecting(ConnectStage.CONNECTING))
     val state: StateFlow<SessionState> = _state.asStateFlow()
 
-    private val prompts = PromptBroker { stage ->
-        if (_state.value is SessionState.Connecting) _state.value = SessionState.Connecting(stage)
+    private val prompts = PromptBroker { stage, hop ->
+        if (_state.value is SessionState.Connecting) _state.value = SessionState.Connecting(stage, hop)
     }
     val prompt: StateFlow<PendingPrompt?> = prompts.prompt
 

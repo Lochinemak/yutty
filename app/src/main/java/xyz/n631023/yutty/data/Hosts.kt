@@ -20,6 +20,10 @@ data class HostSummary(
     val authMode: AuthMode,
     val hasPassword: Boolean,
     val hasKey: Boolean,
+    /** Labels of the jump hosts in front of this host, closest first. */
+    val jumpHosts: List<String> = emptyList(),
+    /** `SOCKS5 host:port`, `HTTP host:port`, `command` or `missing`. */
+    val proxy: String? = null,
 ) {
     val supported: Boolean get() = protocol == "ssh"
     val title: String get() = label.ifBlank { hostname }

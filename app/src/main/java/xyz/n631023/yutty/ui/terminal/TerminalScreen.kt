@@ -55,6 +55,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import org.connectbot.terminal.Terminal
+import xyz.n631023.yutty.data.HostSummary
+import xyz.n631023.yutty.ui.common.endText
+import xyz.n631023.yutty.ui.common.hopText
+import xyz.n631023.yutty.ui.common.stageText
 import xyz.n631023.yutty.AppGraph
 import xyz.n631023.yutty.R
 import xyz.n631023.yutty.core.ConnectStage
@@ -203,14 +207,14 @@ private fun SessionPage(
             exit = fadeOut() + scaleOut(targetScale = 0.96f),
             modifier = Modifier.align(Alignment.Center),
         ) {
-            StatusCard(state, onReconnect, onClose)
+            StatusCard(state, session.host, onReconnect, onClose)
         }
     }
     if (active) prompt?.let { PromptDialog(it) }
 }
 
 @Composable
-private fun StatusCard(state: SessionState, onReconnect: () -> Unit, onClose: () -> Unit) {
+private fun StatusCard(state: SessionState, host: HostSummary, onReconnect: () -> Unit, onClose: () -> Unit) {
     Surface(
         shape = RoundedCornerShape(20.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -225,7 +229,10 @@ private fun StatusCard(state: SessionState, onReconnect: () -> Unit, onClose: ()
             when (state) {
                 is SessionState.Connecting -> {
                     CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 3.dp)
-                    Text(stringResource(stageText(state.stage)))
+                    hopText(state.hop, host)?.let {
+                        Text(it, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                    }
+                    Text(stageText(state.stage))
                 }
                 is SessionState.Ended -> {
                     Text(endText(state), style = MaterialTheme.typography.titleMedium)
@@ -240,21 +247,3 @@ private fun StatusCard(state: SessionState, onReconnect: () -> Unit, onClose: ()
     }
 }
 
-private fun stageText(stage: ConnectStage) = when (stage) {
-    ConnectStage.CONNECTING -> R.string.stage_connecting
-    ConnectStage.HANDSHAKE -> R.string.stage_handshake
-    ConnectStage.AUTHENTICATING -> R.string.stage_authenticating
-    ConnectStage.OPENING_SHELL, ConnectStage.READY -> R.string.stage_opening
-}
-
-@Composable
-private fun endText(s: SessionState.Ended): String = when (s.reason) {
-    EndReason.Exited -> stringResource(R.string.ended_exited, s.detail ?: "?")
-    EndReason.Disconnected -> stringResource(R.string.ended_disconnected)
-    EndReason.Cancelled -> stringResource(R.string.ended_cancelled)
-    EndReason.HostKeyRejected -> stringResource(R.string.ended_host_key)
-    EndReason.AuthFailed -> stringResource(R.string.ended_auth)
-    EndReason.Timeout -> stringResource(R.string.ended_timeout)
-    EndReason.Network -> stringResource(R.string.ended_network, s.detail.orEmpty())
-    EndReason.Error -> stringResource(R.string.ended_error, s.detail.orEmpty())
-}

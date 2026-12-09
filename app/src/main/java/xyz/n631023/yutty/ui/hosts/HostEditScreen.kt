@@ -40,6 +40,8 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import xyz.n631023.yutty.data.HostSummary
+import xyz.n631023.yutty.ui.common.proxyText
 import xyz.n631023.yutty.AppGraph
 import xyz.n631023.yutty.R
 import xyz.n631023.yutty.data.AuthMode
@@ -154,6 +156,8 @@ fun HostEditScreen(
     val draft by vm.draft.collectAsStateWithLifecycle()
     val keys by vm.keys.collectAsStateWithLifecycle()
     val identities by vm.identities.collectAsStateWithLifecycle()
+    val hosts by graph.hosts.hosts.collectAsStateWithLifecycle()
+    val saved = hosts.firstOrNull { it.id == hostId }
 
     Scaffold(
         topBar = {
@@ -283,7 +287,27 @@ fun HostEditScreen(
                     }
                 }
             }
+            saved?.takeIf { it.jumpHosts.isNotEmpty() || it.proxy != null }?.let { RouteInfo(it) }
         }
+    }
+}
+
+/** Jump hosts and proxy, set on the desktop and shown read-only here. */
+@Composable
+private fun RouteInfo(host: HostSummary) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(top = 8.dp)) {
+        Text(stringResource(R.string.edit_route), style = MaterialTheme.typography.labelLarge)
+        if (host.jumpHosts.isNotEmpty()) {
+            Text(stringResource(R.string.edit_route_jump_hosts, host.jumpHosts.joinToString(" → ")), style = MaterialTheme.typography.bodyMedium)
+        }
+        host.proxy?.let {
+            Text(stringResource(R.string.edit_route_proxy, proxyText(it)), style = MaterialTheme.typography.bodyMedium)
+        }
+        Text(
+            stringResource(R.string.edit_route_read_only),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 

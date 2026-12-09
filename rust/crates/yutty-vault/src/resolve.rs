@@ -78,6 +78,22 @@ pub enum ResolveError {
     Proxy,
     #[error("this host connects through jump hosts, which are not supported yet")]
     JumpHosts,
+    /// The `String` names the host whose setting is at fault (target or hop).
+    #[error("the saved proxy for {0} no longer exists")]
+    ProxyMissing(String),
+    #[error("the proxy identity for {0} no longer exists")]
+    ProxyIdentityMissing(String),
+    #[error("the proxy identity for {0} has no username or password")]
+    ProxyIdentityIncomplete(String),
+    #[error("the proxy password for {0} cannot be read on this device")]
+    ProxyUnreadable(String),
+    #[error("the proxy settings for {0} are incomplete")]
+    ProxyIncomplete(String),
+    #[error("{0} uses a proxy command, which Android cannot run")]
+    ProxyCommand(String),
+    /// A hop that is gone, or that cannot serve as an SSH hop (telnet, …).
+    #[error("jump host {0} is missing or cannot be used as a jump host")]
+    JumpHostMissing(String),
 }
 
 /// JavaScript truthiness.
@@ -102,7 +118,7 @@ fn non_empty_array(v: Option<&Value>) -> bool {
     v.and_then(Value::as_array).is_some_and(|a| !a.is_empty())
 }
 
-fn str_of<'a>(o: &'a Obj, k: &str) -> Option<&'a str> {
+pub(crate) fn str_of<'a>(o: &'a Obj, k: &str) -> Option<&'a str> {
     o.get(k).and_then(Value::as_str)
 }
 
@@ -196,7 +212,8 @@ fn group_defaults(group: &str, configs: &[Obj]) -> Obj {
 }
 
 /// §3.3–3.4 and §3.6: the effective host.
-fn overlay(h: &Obj, d: &Obj, settings: Option<&Value>) -> Obj {
+fn overlay(h: &Obj, d: &Obj, snapshot: &Obj) -> Obj {
+    let settings = snapshot.get("settings");
     let mut e = h.clone();
     let host_identity = truthy(h.get("identityId"));
     let username_choice = str_of(h, "username").map(js_trim).is_some_and(|u| !u.is_empty() && u != "root");
@@ -217,10 +234,12 @@ fn overlay(h: &Obj, d: &Obj, settings: Option<&Value>) -> Obj {
         if k == "password" && h.get("savePassword") == Some(&Value::Bool(false)) {
             continue;
         }
-        if k == "proxyProfileId" && (!is_unset(h.get("proxyConfig")) || !truthy(Some(dv))) {
+        // The desktop tests `!== undefined` here: any value the host holds,
+        // `""` and `null` included, blocks the group's other proxy field.
+        if k == "proxyProfileId" && (h.contains_key("proxyConfig") || !truthy(Some(dv))) {
             continue;
         }
-        if k == "proxyConfig" && !is_unset(h.get("proxyProfileId")) {
+        if k == "proxyConfig" && h.contains_key("proxyProfileId") {
             continue;
         }
         let host_unset = if k == "identityId" { matches!(h.get(k), None | Some(Value::Null)) } else { is_unset(h.get(k)) };
@@ -234,7 +253,8 @@ fn overlay(h: &Obj, d: &Obj, settings: Option<&Value>) -> Obj {
         e.remove("proxyConfig");
     } else if !truthy(e.get("proxyProfileId")) && !truthy(e.get("proxyConfig")) {
         let global = settings.and_then(|s| s.get("defaultProxyProfileId")).and_then(Value::as_str).map(js_trim);
-        if let Some(g) = global.filter(|g| !g.is_empty()) {
+        // A default that names no saved profile is ignored, not refused.
+        if let Some(g) = global.filter(|g| !g.is_empty() && profile(snapshot, g).is_some()) {
             e.insert("proxyProfileId".into(), g.into());
         }
     }
@@ -252,7 +272,7 @@ pub fn transport(e: &Obj) -> String {
     }
 }
 
-fn by_id<'a>(snapshot: &'a Obj, collection: &str, id: &str) -> Option<&'a Obj> {
+pub(crate) fn by_id<'a>(snapshot: &'a Obj, collection: &str, id: &str) -> Option<&'a Obj> {
     snapshot.get(collection)?.as_array()?.iter().filter_map(Value::as_object).find(|o| str_of(o, "id") == Some(id))
 }
 
@@ -275,9 +295,25 @@ pub fn effective_host(snapshot: &Obj, host_id: &str) -> Option<Obj> {
         })
         .unwrap_or_default();
     let d = group_defaults(str_of(&h, "group").unwrap_or(""), &configs);
-    Some(overlay(&h, &d, snapshot.get("settings")))
+    let mut e = overlay(&h, &d, snapshot);
+    // §3.6: a profile reference becomes the profile's configuration.
+    if !truthy(e.get("proxyConfig"))
+        && let Some(config) = str_of(&e, "proxyProfileId")
+            .filter(|id| !id.is_empty())
+            .and_then(|id| profile(snapshot, id))
+            .and_then(|p| p.get("config"))
+    {
+        e.insert("proxyConfig".into(), config.clone());
+    }
+    Some(e)
 }
 
+fn profile<'a>(snapshot: &'a Obj, id: &str) -> Option<&'a Obj> {
+    by_id(snapshot, "proxyProfiles", id)
+}
+
+/// One host on its own: refuses hosts that need a proxy or jump hosts.
+/// [`route`] is the full connection plan.
 pub fn resolve(snapshot: &Obj, host_id: &str) -> Result<Resolved, ResolveError> {
     let e = effective_host(snapshot, host_id).ok_or(ResolveError::NotFound)?;
     let t = transport(&e);
@@ -287,10 +323,23 @@ pub fn resolve(snapshot: &Obj, host_id: &str) -> Result<Resolved, ResolveError> 
     if truthy(e.get("proxyProfileId")) || truthy(e.get("proxyConfig")) {
         return Err(ResolveError::Proxy);
     }
-    if e.get("hostChain").and_then(|c| c.get("hostIds")).is_some_and(|ids| non_empty_array(Some(ids))) {
+    if !chain_ids(&e).is_empty() {
         return Err(ResolveError::JumpHosts);
     }
+    Ok(auth(snapshot, &e))
+}
 
+pub(crate) fn chain_ids(e: &Obj) -> Vec<String> {
+    e.get("hostChain")
+        .and_then(|c| c.get("hostIds"))
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+        .unwrap_or_default()
+}
+
+/// §4–§8 for one effective host: who to log in as, with what, keepalive.
+fn auth(snapshot: &Obj, e: &Obj) -> Resolved {
+    let e = e.clone();
     // §4: identity, then host.
     let ident = if truthy(e.get("identityId")) {
         str_of(&e, "identityId").and_then(|i| by_id(snapshot, "identities", i))
@@ -372,7 +421,7 @@ pub fn resolve(snapshot: &Obj, host_id: &str) -> Result<Resolved, ResolveError> 
     };
     let clamp = |v: f64| if v.is_finite() && v > 0.0 { v.min(u32::MAX as f64) as u32 } else { 0 };
 
-    Ok(Resolved {
+    Resolved {
         hostname: str_of(&e, "hostname").unwrap_or("").to_string(),
         port,
         username: if username.is_empty() && !needs_credentials { "root".into() } else { username },
@@ -385,8 +434,205 @@ pub fn resolve(snapshot: &Obj, host_id: &str) -> Result<Resolved, ResolveError> 
         keepalive_count_max: clamp(kc),
         keepalive_from_vault,
         needs_credentials,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyKind {
+    Http,
+    Socks5,
+}
+
+/// The proxy the first hop is dialed through, credentials resolved.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Proxy {
+    pub kind: ProxyKind,
+    pub host: String,
+    pub port: u16,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hop {
+    pub host_id: String,
+    /// The host's label, or its hostname: for prompts and errors.
+    pub label: String,
+    pub resolved: Resolved,
+}
+
+/// How to reach a host (§9): jump hosts from the client outward, then the
+/// target, and the proxy (if any) for the first of them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Route {
+    pub hops: Vec<Hop>,
+    pub proxy: Option<Proxy>,
+}
+
+impl Route {
+    pub fn target(&self) -> &Hop {
+        self.hops.last().expect("a route always has its target")
+    }
+}
+
+pub(crate) fn label_of(e: &Obj) -> String {
+    str_of(e, "label")
+        .map(js_trim)
+        .filter(|l| !l.is_empty())
+        .or_else(|| str_of(e, "hostname"))
+        .unwrap_or("")
+        .to_string()
+}
+
+/// The three checks the desktop makes on every proxy setting before it
+/// dials, whether or not that setting ends up being used.
+#[derive(Clone, Copy)]
+enum ProxyCheck {
+    Profile,
+    IdentityExists,
+    IdentityComplete,
+}
+
+const PROXY_CHECKS: [ProxyCheck; 3] = [ProxyCheck::Profile, ProxyCheck::IdentityExists, ProxyCheck::IdentityComplete];
+
+fn check_proxy(snapshot: &Obj, e: &Obj, label: &str, check: ProxyCheck) -> Result<(), ResolveError> {
+    let config = e.get("proxyConfig").and_then(Value::as_object);
+    match check {
+        ProxyCheck::Profile => {
+            if config.is_none() && truthy(e.get("proxyProfileId")) {
+                return Err(ResolveError::ProxyMissing(label.into()));
+            }
+        }
+        ProxyCheck::IdentityExists | ProxyCheck::IdentityComplete => {
+            let Some(id) = config.and_then(|c| str_of(c, "identityId")).filter(|i| !i.is_empty()) else {
+                return Ok(());
+            };
+            match (by_id(snapshot, "identities", id), check) {
+                (None, ProxyCheck::IdentityExists) => return Err(ResolveError::ProxyIdentityMissing(label.into())),
+                (Some(identity), ProxyCheck::IdentityComplete) => {
+                    let user = str_of(identity, "username").map(js_trim).unwrap_or("");
+                    let pw = str_of(identity, "password");
+                    // A placeholder counts as present: it is reported as
+                    // unreadable later, and only if this proxy is used.
+                    if user.is_empty() || !pw.is_some_and(|p| is_placeholder(p) || !p.is_empty()) {
+                        return Err(ResolveError::ProxyIdentityIncomplete(label.into()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `Number(port)` is an integer in 1..=65535 (strings count, as in JS).
+pub(crate) fn valid_port(v: Option<&Value>) -> Option<u16> {
+    let n = match v? {
+        Value::Number(n) => as_f64(n),
+        Value::String(s) => {
+            let t = js_trim(s);
+            if t.is_empty() { 0.0 } else { t.parse::<f64>().ok()? }
+        }
+        _ => return None,
+    };
+    (n.fract() == 0.0 && (1.0..=65535.0).contains(&n)).then_some(n as u16)
+}
+
+/// A complete proxy endpoint (`isCompleteProxyConfig`).
+fn proxy_complete(e: &Obj) -> bool {
+    let Some(c) = e.get("proxyConfig").and_then(Value::as_object) else { return false };
+    if str_of(c, "type") == Some("command") {
+        return str_of(c, "command").is_some_and(|c| !js_trim(c).is_empty());
+    }
+    str_of(c, "host").is_some_and(|h| !js_trim(h).is_empty()) && valid_port(c.get("port")).is_some()
+}
+
+/// Turns the chosen setting into something Yutty can dial.
+fn proxy_of(snapshot: &Obj, c: &Obj, label: &str) -> Result<Proxy, ResolveError> {
+    let identity = str_of(c, "identityId").filter(|i| !i.is_empty()).and_then(|i| by_id(snapshot, "identities", i));
+    let source = identity.unwrap_or(c);
+    let username = str_of(source, "username").map(js_trim).filter(|u| !u.is_empty()).map(String::from);
+    let raw_password = str_of(source, "password");
+    if username.is_some() && raw_password.is_some_and(is_placeholder) {
+        return Err(ResolveError::ProxyUnreadable(label.into()));
+    }
+    let kind = match str_of(c, "type") {
+        Some("http") => ProxyKind::Http,
+        Some("socks5") => ProxyKind::Socks5,
+        Some("command") => return Err(ResolveError::ProxyCommand(label.into())),
+        _ => return Err(ResolveError::ProxyIncomplete(label.into())),
+    };
+    let host = str_of(c, "host").map(js_trim).unwrap_or("");
+    let (Some(port), false) = (valid_port(c.get("port")), host.is_empty()) else {
+        return Err(ResolveError::ProxyIncomplete(label.into()));
+    };
+    Ok(Proxy {
+        kind,
+        host: host.to_string(),
+        port,
+        username,
+        password: raw_password.filter(|p| !p.is_empty() && !is_placeholder(p)).map(String::from),
     })
 }
+
+/// The full connection plan for `host_id` (§9 and §3.6), with the
+/// desktop's refusals in the desktop's order.
+pub fn route(snapshot: &Obj, host_id: &str) -> Result<Route, ResolveError> {
+    let e = effective_host(snapshot, host_id).ok_or(ResolveError::NotFound)?;
+    let t = transport(&e);
+    if t != "ssh" {
+        return Err(ResolveError::Unsupported(t));
+    }
+    let target_label = label_of(&e);
+
+    // 1. Every hop must exist and be able to serve as an SSH hop. Hops are
+    //    dialed over SSH whatever their own transport says.
+    let mut jumps: Vec<(String, Obj, String)> = Vec::new();
+    for id in chain_ids(&e) {
+        let raw = by_id(snapshot, "hosts", &id).ok_or_else(|| ResolveError::JumpHostMissing(id.clone()))?;
+        let servable = match raw.get("protocol") {
+            None => true,
+            Some(Value::String(p)) => matches!(p.as_str(), "ssh" | "mosh" | "et"),
+            Some(_) => false,
+        };
+        if !servable {
+            return Err(ResolveError::JumpHostMissing(id));
+        }
+        let h = effective_host(snapshot, &id).ok_or_else(|| ResolveError::JumpHostMissing(id.clone()))?;
+        let label = label_of(&h);
+        jumps.push((id, h, label));
+    }
+
+    // 2. The target's proxy setting, then 3. every hop's, check by check.
+    for check in PROXY_CHECKS {
+        check_proxy(snapshot, &e, &target_label, check)?;
+    }
+    for check in PROXY_CHECKS {
+        for (_, h, label) in &jumps {
+            check_proxy(snapshot, h, label, check)?;
+        }
+    }
+
+    // 4. The first hop uses its own complete proxy, else the target's.
+    //    Later hops are reached through the previous one, never a proxy.
+    let chosen = match jumps.first() {
+        Some((_, h, label)) if proxy_complete(h) => h.get("proxyConfig").and_then(Value::as_object).map(|c| (c, label)),
+        _ => None,
+    }
+    .or_else(|| e.get("proxyConfig").and_then(Value::as_object).map(|c| (c, &target_label)));
+    let proxy = match chosen {
+        Some((c, label)) => Some(proxy_of(snapshot, c, label)?),
+        None => None,
+    };
+
+    let mut hops: Vec<Hop> = jumps
+        .into_iter()
+        .map(|(host_id, h, label)| Hop { resolved: auth(snapshot, &h), host_id, label })
+        .collect();
+    hops.push(Hop { host_id: host_id.to_string(), resolved: auth(snapshot, &e), label: target_label });
+    Ok(Route { hops, proxy })
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -483,6 +729,7 @@ mod tests {
                 {"id": "c", "hostname": "x", "hostChain": {"hostIds": ["l"]}}
             ],
             "groupConfigs": [{"path": "T", "protocol": "telnet"}],
+            "proxyProfiles": [{"id": "prof", "label": "p", "config": {"type": "socks5", "host": "p", "port": 1080}}],
             "settings": {"defaultProxyProfileId": " prof "}
         }));
         assert_eq!(resolve(&s, "l"), Err(ResolveError::Unsupported("local".into())));
