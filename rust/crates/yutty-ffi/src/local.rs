@@ -54,9 +54,11 @@ impl LocalShell {
     pub(crate) fn start(spec: LocalSpec) -> std::io::Result<LocalShell> {
         let (mut master, mut slave) = (-1, -1);
         let mut ws = winsize(spec.cols, spec.rows);
-        // SAFETY: out-pointers to two ints; no name buffer or termios. (The
-        // pointers are `*mut` on BSDs and `*const` on Linux; `*mut` fits both.)
-        if unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &mut ws) } != 0 {
+        // The termios and winsize pointers are `*const` on Linux and Android
+        // but `*mut` on macOS; a raw `*mut` fits both.
+        let ws_ptr: *mut libc::winsize = &raw mut ws;
+        // SAFETY: out-pointers to two ints; no name buffer or termios.
+        if unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), ws_ptr) } != 0 {
             return Err(last_error("openpty"));
         }
         // SAFETY: openpty just returned these descriptors; we own them now.
