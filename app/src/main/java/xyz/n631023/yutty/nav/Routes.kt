@@ -32,3 +32,12 @@ import kotlinx.serialization.Serializable
 @Serializable data class GroupRoute(val path: String) : NavKey
 
 @Serializable data class EditGroupRoute(val path: String) : NavKey
+
+/** Tab roots. */
+@Serializable data object VaultRoute : NavKey
+
+@Serializable data object ConnectionsRoute : NavKey
+
+@Serializable data object SnippetsRoute : NavKey
+
+@Serializable data object KnownHostsRoute : NavKey

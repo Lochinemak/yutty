@@ -287,6 +287,7 @@ fun HostEditScreen(
                     }
                 }
             }
+            HostIconEditor(d) { f -> vm.edit(f) }
             saved?.takeIf { it.jumpHosts.isNotEmpty() || it.proxy != null }?.let { RouteInfo(it) }
         }
     }

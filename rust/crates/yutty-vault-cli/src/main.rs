@@ -156,6 +156,27 @@ fn host_edit(r: &Value) -> Result<Value, CrdtError> {
             (Some("identity"), Some(id)) => Credential::Identity(id),
             _ => return Err(bad("credential")),
         },
+        icon: match (s("iconSource"), s("iconColor")) {
+            (None, None) => None,
+            (src, color) => {
+                use yutty_vault::host_icon::{IconColor, IconSource};
+                let src = src.unwrap_or_else(|| "auto".into());
+                let color = color.unwrap_or_else(|| "auto".into());
+                let source = match src.split_once(':') {
+                    None if src == "auto" => IconSource::Auto,
+                    Some(("os", id)) => IconSource::Os(id.into()),
+                    Some(("glyph", id)) => IconSource::Glyph(id.into()),
+                    _ => return Err(bad("iconSource")),
+                };
+                let color = match color.split_once(':') {
+                    None if color == "auto" => IconColor::Auto,
+                    Some(("palette", id)) => IconColor::Palette(id.into()),
+                    Some(("custom", hex)) => IconColor::Custom(hex.into()),
+                    _ => return Err(bad("iconColor")),
+                };
+                Some((source, color))
+            }
+        },
     };
     let now = r.get("now").and_then(Value::as_i64).unwrap_or(1);
     let new_id = r.get("newId").and_then(Value::as_str).unwrap_or("new-host");
@@ -252,6 +273,31 @@ fn crdt_op(r: &Value) -> Result<Value, CrdtError> {
             })
         }
         "hostEdit" => host_edit(r),
+        // Host icons (docs/protocol/host-icons.md).
+        "normalizeOs" => Ok(json!(yutty_vault::host_icon::normalize_os(r.get("raw").and_then(Value::as_str).unwrap_or_default()))),
+        "detectOs" => {
+            use yutty_vault::host_icon::{self, Detect};
+            let ident = r.get("ident").and_then(Value::as_str).unwrap_or_default();
+            let skip = r.get("skipProbe").and_then(Value::as_bool).unwrap_or(false);
+            Ok(match host_icon::detect_plan(ident, skip) {
+                Detect::Known(os) => json!({"os": os, "probed": false}),
+                Detect::Nothing => json!({"os": null, "probed": false}),
+                Detect::Probe => {
+                    let out = r.get("probeOutput").and_then(Value::as_str);
+                    json!({"os": out.and_then(host_icon::os_from_probe), "probed": true})
+                }
+            })
+        }
+        "hostIcon" => {
+            use yutty_vault::host_icon::{self, IconColor};
+            let a = host_icon::appearance(obj("host")?);
+            let (color, custom) = match a.color {
+                IconColor::Auto => (Value::Null, false),
+                IconColor::Palette(p) => (json!(p), false),
+                IconColor::Custom(h) => (json!(h), true),
+            };
+            Ok(json!({"os": a.os, "glyph": a.glyph, "color": color, "customColor": custom, "manual": a.manual, "skipProbe": a.skip_probe}))
+        }
         "pull" => {
             use yutty_vault::sync::{self, PullOutcome, SyncError};
             let file = r.get("file").and_then(Value::as_str);

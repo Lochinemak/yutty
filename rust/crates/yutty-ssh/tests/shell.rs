@@ -152,6 +152,25 @@ impl server::Handler for Conn {
         Ok(())
     }
 
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        command: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        let out: &[u8] = if command == b"cat /etc/os-release 2>/dev/null || uname -a" {
+            b"NAME=\"Debian GNU/Linux\"\nID=debian\n"
+        } else {
+            b""
+        };
+        session.data(channel, out.to_vec())?;
+        session.exit_status_request(channel, 0)?;
+        session.eof(channel)?;
+        session.close(channel)?;
+        Ok(())
+    }
+
     async fn window_change_request(
         &mut self,
         channel: ChannelId,
@@ -582,4 +601,33 @@ async fn flood_arrives_whole_in_bounded_chunks() {
         chunks < FLOOD / 1024,
         "output should be coalesced, got {chunks} chunks"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn server_ident_and_a_command_beside_the_shell() {
+    let port = start(None, host_key()).await;
+    let kh = Arc::new(StdMutex::new(KnownHosts::default()));
+    let p = Arc::new(Script { accept_host: true, ..Default::default() });
+    let shell = connect_shell(spec(port, "alice", AuthMethod::Password, Credentials { password: pw("pw"), ..Default::default() }), kh, p, 1)
+        .await
+        .unwrap();
+    read_until(&shell, "hello").await;
+    let conn = shell.connection();
+    let ident = conn.server_ident().expect("ident recorded once a channel opened");
+    assert!(ident.starts_with("SSH-2.0-") && ident.to_lowercase().contains("russh"), "{ident}");
+    let out = conn
+        .exec_capture(yutty_vault_probe(), 1024, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(out, b"NAME=\"Debian GNU/Linux\"\nID=debian\n");
+    // Capped output.
+    assert_eq!(conn.exec_capture(yutty_vault_probe(), 4, Duration::from_secs(5)).await.unwrap(), b"NAME");
+    // The shell still works.
+    shell.write(b"ping\r".to_vec());
+    read_until(&shell, "ping").await;
+    shell.close().await;
+}
+
+fn yutty_vault_probe() -> &'static str {
+    "cat /etc/os-release 2>/dev/null || uname -a"
 }

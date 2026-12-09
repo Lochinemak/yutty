@@ -29,6 +29,10 @@ class SessionRegistry(
     private val scope: CoroutineScope,
     /** The encoding the user picked for a host on this device, if any. */
     private val rememberedEncoding: (String) -> String? = { null },
+    /** Called with a host ID and the OS a terminal connection found there. */
+    private val onOsDetected: suspend (String, String) -> Unit = { _, _ -> },
+    /** Called for every terminal opened (for the recent list). */
+    private val onOpened: (HostSummary) -> Unit = {},
 ) {
     private val _sessions = MutableStateFlow<List<TerminalSession>>(emptyList())
     val sessions: StateFlow<List<TerminalSession>> = _sessions.asStateFlow()
@@ -43,7 +47,10 @@ class SessionRegistry(
             parent = scope,
             initialEncoding = rememberedEncoding(host.id) ?: host.encoding,
             onEnded = { refreshService() },
+            onOsDetected = onOsDetected,
+            localHome = context.filesDir.absolutePath,
         )
+        onOpened(host)
         _sessions.update { it + session }
         session.start()
         refreshService()

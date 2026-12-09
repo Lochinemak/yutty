@@ -23,6 +23,8 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 import org.connectbot.terminal.TerminalEmulator
 import org.connectbot.terminal.TerminalEmulatorFactory
+import xyz.n631023.yutty.core.AuthMethod
+import xyz.n631023.yutty.core.ConnectRequest
 import xyz.n631023.yutty.core.ConnectStage
 import xyz.n631023.yutty.core.Core
 import xyz.n631023.yutty.core.EnvVar
@@ -41,6 +43,8 @@ import kotlinx.coroutines.sync.withLock
 import xyz.n631023.yutty.core.SshSession
 import xyz.n631023.yutty.core.Vault
 import xyz.n631023.yutty.data.HostSummary
+import xyz.n631023.yutty.data.LocalTerminal
+import xyz.n631023.yutty.data.QuickTarget
 import xyz.n631023.yutty.data.TerminalPrefs
 
 @Immutable
@@ -85,6 +89,9 @@ class TerminalSession(
     parent: CoroutineScope,
     initialEncoding: String = host.encoding,
     private val onEnded: (TerminalSession) -> Unit,
+    private val onOsDetected: suspend (String, String) -> Unit = { _, _ -> },
+    /** Where a local terminal starts (the app's files directory). */
+    private val localHome: String = "/",
 ) {
     private val scope = CoroutineScope(parent.coroutineContext + SupervisorJob(parent.coroutineContext[Job]) + Dispatchers.Default)
 
@@ -170,8 +177,28 @@ class TerminalSession(
             // make programs print what the terminal then misreads.
             env = if (codec.encoding == TerminalCodec.UTF8) listOf(EnvVar("LANG", "en_US.UTF-8")) else emptyList(),
         )
+        val quick = QuickTarget.fromId(host.id)
         val session = try {
-            core.await().connectHost(vault.await(), host.id, options, prompts)
+            when {
+                host.protocol == LocalTerminal.PROTOCOL -> core.await().openLocalShell(localHome, options)
+                // Typed in by hand: no saved secrets, so passwords are asked for.
+                quick != null -> core.await().connect(
+                    ConnectRequest(
+                        host = quick.hostname,
+                        port = quick.port.toUShort(),
+                        username = quick.username,
+                        method = AuthMethod.AUTO,
+                        term = options.term,
+                        cols = options.cols,
+                        rows = options.rows,
+                        keepaliveSecs = options.keepaliveSecs,
+                        keepaliveMax = options.keepaliveMax,
+                        env = options.env,
+                    ),
+                    prompts,
+                )
+                else -> core.await().connectHost(vault.await(), host.id, options, prompts)
+            }
         } catch (e: FfiException) {
             end(endReason(e), e.detailText())
             return
@@ -179,6 +206,12 @@ class TerminalSession(
         ssh = session
         size.value?.let { (c, r) -> session.resize(c.toUInt(), r.toUInt()) }
         _state.value = SessionState.Connected
+        // As the desktop does after each login: learn the host's OS for its
+        // icon. Best effort; a failure leaves the stored value alone.
+        if (host.supported && quick == null) scope.launch {
+            val os = runCatching { session.detectOs(host.icon.skipProbe) }.getOrNull() ?: return@launch
+            runCatching { onOsDetected(host.id, os) }.onFailure { Log.w(TAG, "could not store detected OS") }
+        }
 
         var exit: UInt? = null
         while (true) {

@@ -36,10 +36,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,13 +45,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import androidx.fragment.app.FragmentActivity
 import androidx.compose.material3.Switch
 import androidx.compose.animation.AnimatedVisibility
@@ -65,36 +57,9 @@ import xyz.n631023.yutty.ui.common.canLock
 import xyz.n631023.yutty.AppGraph
 import xyz.n631023.yutty.BuildConfig
 import xyz.n631023.yutty.R
-import xyz.n631023.yutty.core.KnownHostRecord
-
-@Immutable
-data class KnownHostsState(val loaded: Boolean = false, val items: List<KnownHostRecord> = emptyList())
 
 class SettingsViewModel(private val graph: AppGraph) : ViewModel() {
     val terminal = graph.settings.terminal
-    private val _known = MutableStateFlow(KnownHostsState())
-    val known = _known.asStateFlow()
-
-    init {
-        reload()
-    }
-
-    private fun reload() {
-        viewModelScope.launch {
-            val core = graph.core.await()
-            val list = withContext(Dispatchers.IO) { core.knownHosts() }
-            _known.value = KnownHostsState(true, list.sortedBy { it.host.lowercase() })
-        }
-    }
-
-    fun forget(h: KnownHostRecord) {
-        viewModelScope.launch {
-            val core = graph.core.await()
-            withContext(Dispatchers.IO) { core.forgetKnownHost(h.host, h.port) }
-            reload()
-        }
-    }
-
     fun setFontSize(v: Float) = graph.settings.update { it.copy(fontSizeSp = v) }
     fun setTheme(id: String) = graph.settings.update { it.copy(themeId = id) }
     fun setKeepalive(secs: Int) = graph.settings.update { it.copy(keepaliveSecs = secs) }
@@ -104,22 +69,24 @@ class SettingsViewModel(private val graph: AppGraph) : ViewModel() {
 @Composable
 fun SettingsScreen(
     graph: AppGraph,
-    onBack: () -> Unit,
+    /** `null` when Settings is a tab, with nothing to go back to. */
+    onBack: (() -> Unit)?,
     onDiagnostics: () -> Unit,
     onLicenses: () -> Unit,
     onSync: () -> Unit,
     vm: SettingsViewModel = viewModel { SettingsViewModel(graph) },
 ) {
     val prefs by vm.terminal.collectAsStateWithLifecycle()
-    val known by vm.known.collectAsStateWithLifecycle()
 
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text(stringResource(R.string.settings_title)) },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.back))
+                    if (onBack != null) {
+                        IconButton(onClick = onBack) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.back))
+                        }
                     }
                 },
             )
@@ -165,41 +132,6 @@ fun SettingsScreen(
                             )
                         }
                     }
-                }
-            }
-            item(key = "kh-title") {
-                Text(
-                    stringResource(R.string.settings_known_hosts),
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(start = 20.dp, top = 20.dp, bottom = 4.dp),
-                )
-            }
-            if (known.loaded && known.items.isEmpty()) {
-                item(key = "kh-empty") {
-                    Text(
-                        stringResource(R.string.settings_known_hosts_empty),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
-                    )
-                }
-            }
-            items(known.items, key = { "kh:${it.host}:${it.port}:${it.fingerprint}" }) { h ->
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.animateItem().fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(if (h.port.toInt() == 22) h.host else "${h.host}:${h.port}", style = MaterialTheme.typography.bodyLarge)
-                        Text(
-                            "${h.algorithm} ${h.fingerprint}",
-                            fontFamily = MonoFamily,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                        )
-                    }
-                    TextButton(onClick = { vm.forget(h) }) { Text(stringResource(R.string.settings_forget)) }
                 }
             }
             item(key = "divider") { HorizontalDivider(Modifier.padding(top = 16.dp)) }

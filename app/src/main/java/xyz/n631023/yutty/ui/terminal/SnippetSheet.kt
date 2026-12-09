@@ -90,7 +90,7 @@ fun SnippetSheet(snippets: List<SnippetRecord>, onRun: (SnippetRecord) -> Unit, 
 }
 
 @Composable
-private fun SnippetRow(s: SnippetRecord, modifier: Modifier, onClick: () -> Unit) {
+internal fun SnippetRow(s: SnippetRecord, modifier: Modifier, onClick: () -> Unit) {
     val enabled = !s.script
     Column(
         verticalArrangement = Arrangement.spacedBy(2.dp),

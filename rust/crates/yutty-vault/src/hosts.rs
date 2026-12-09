@@ -39,6 +39,8 @@ pub struct HostView {
     /// How terminal bytes are decoded: `gb18030` when the host's charset
     /// (or its group's) names it, else `utf-8`.
     pub encoding: &'static str,
+    /// The icon: OS (detected or picked), glyph and colour.
+    pub appearance: crate::host_icon::Appearance,
 }
 
 /// The desktop's reading of a `charset`: GB18030 and its subsets, UTF-8, or
@@ -87,6 +89,7 @@ fn view(o: &Map<String, Value>) -> Option<HostView> {
         jump_hosts: Vec::new(),
         proxy: None,
         encoding: "utf-8",
+        appearance: crate::host_icon::appearance(o),
         id,
     })
 }
@@ -172,6 +175,8 @@ pub struct HostInput {
     pub auth_method: String,
     pub password: PasswordChange,
     pub credential: Credential,
+    /// The icon choice; `None` leaves the icon fields alone.
+    pub icon: Option<(crate::host_icon::IconSource, crate::host_icon::IconColor)>,
 }
 
 /// Fields that make up a host's sign-in; writing any of them also marks
@@ -232,6 +237,9 @@ pub fn host_mutations(state: &State, input: &HostInput, new_id: &str, now_ms: i6
                 v.insert("identityFileId".into(), json!(k));
             }
             Credential::Keep | Credential::Manual => {}
+        }
+        if let Some((source, color)) = &input.icon {
+            crate::host_icon::insert_appearance(&mut v, source, color)?;
         }
         let position = next_position(state, "hosts");
         let m = Mutation::EntityUpsert { collection: "hosts".into(), entity_id: new_id.into(), value: v, position: Some(position) };
@@ -303,6 +311,9 @@ pub fn host_mutations(state: &State, input: &HostInput, new_id: &str, now_ms: i6
             del(&mut out, "identityFilePaths");
         }
     }
+    if let Some((source, color)) = &input.icon {
+        out.extend(crate::host_icon::appearance_mutations(id, &current, source, color)?);
+    }
     let touches_sign_in = out.iter().any(|m| match m {
         Mutation::EntityFieldSet { field, .. } | Mutation::EntityFieldDelete { field, .. } => SIGN_IN.contains(&field.as_str()),
         _ => false,
@@ -346,6 +357,7 @@ mod tests {
             auth_method: "password".into(),
             password: PasswordChange::Set("pw".into()),
             credential: Credential::Manual,
+            icon: None,
         }
     }
 

@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use yutty_vault::crdt::apply_batch;
 use yutty_ssh::keyinfo::{self, KeyInfoError};
+use yutty_vault::host_icon;
 use yutty_vault::hosts::{self, Credential as VaultCredential, HostInput as VaultHostInput, PasswordChange as VaultPasswordChange};
 use yutty_vault::keys::{self as vkeys, IdentityInput as VaultIdentityInput, NewKey};
 use yutty_vault::replica::{Replica, ReplicaError, new_device_id};
@@ -41,6 +42,98 @@ pub struct HostRecord {
     pub proxy: Option<String>,
     /// Terminal encoding: `utf-8` or `gb18030` (from the host's charset).
     pub encoding: String,
+    pub icon: HostIcon,
+}
+
+/// Where a host's icon comes from, as the editor offers it.
+#[derive(Debug, Clone, PartialEq, uniffi::Enum)]
+pub enum IconSourceChoice {
+    /// The OS detected on the host.
+    Auto,
+    /// An OS logo the user picked (an OS id).
+    Os { id: String },
+    /// A generic glyph instead of a logo.
+    Glyph { id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Enum)]
+pub enum IconColorChoice {
+    Auto,
+    /// A palette colour id.
+    Palette { id: String },
+    /// `#rrggbb`.
+    Custom { hex: String },
+}
+
+/// What a host's icon shows, and the choices behind it.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct HostIcon {
+    /// The OS id shown (picked or detected); empty when unknown.
+    pub os: String,
+    /// The OS detection found last; empty when never detected.
+    pub detected_os: String,
+    /// The OS the user last picked by hand, kept while on automatic.
+    pub manual_os: String,
+    pub source: IconSourceChoice,
+    pub color: IconColorChoice,
+    /// Detection must not run a command on this host.
+    pub skip_probe: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct IconChoice {
+    pub source: IconSourceChoice,
+    pub color: IconColorChoice,
+}
+
+/// The ids the icon editor offers.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct HostIconOptions {
+    /// OS ids, in the desktop's order.
+    pub os: Vec<String>,
+    pub glyphs: Vec<String>,
+    pub palette: Vec<String>,
+}
+
+#[uniffi::export]
+pub fn host_icon_options() -> HostIconOptions {
+    let own = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
+    HostIconOptions { os: own(&host_icon::manual_choices()), glyphs: own(&host_icon::GLYPHS), palette: own(&host_icon::PALETTE) }
+}
+
+fn host_icon(a: host_icon::Appearance) -> HostIcon {
+    let source = match (a.glyph, a.manual) {
+        (Some(id), _) => IconSourceChoice::Glyph { id },
+        (None, true) => IconSourceChoice::Os { id: if a.manual_os.is_empty() { a.os.clone() } else { a.manual_os.clone() } },
+        (None, false) => IconSourceChoice::Auto,
+    };
+    HostIcon {
+        os: a.os,
+        detected_os: a.detected_os,
+        manual_os: a.manual_os,
+        source,
+        color: match a.color {
+            host_icon::IconColor::Auto => IconColorChoice::Auto,
+            host_icon::IconColor::Palette(id) => IconColorChoice::Palette { id },
+            host_icon::IconColor::Custom(hex) => IconColorChoice::Custom { hex },
+        },
+        skip_probe: a.skip_probe,
+    }
+}
+
+fn icon_choice(c: IconChoice) -> (host_icon::IconSource, host_icon::IconColor) {
+    (
+        match c.source {
+            IconSourceChoice::Auto => host_icon::IconSource::Auto,
+            IconSourceChoice::Os { id } => host_icon::IconSource::Os(id),
+            IconSourceChoice::Glyph { id } => host_icon::IconSource::Glyph(id),
+        },
+        match c.color {
+            IconColorChoice::Auto => host_icon::IconColor::Auto,
+            IconColorChoice::Palette { id } => host_icon::IconColor::Palette(id),
+            IconColorChoice::Custom { hex } => host_icon::IconColor::Custom(hex),
+        },
+    )
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -176,6 +269,8 @@ pub struct HostInput {
     pub auth_method: String,
     pub password: PasswordChange,
     pub credential: CredentialChoice,
+    /// `None` leaves the icon as it is.
+    pub icon: Option<IconChoice>,
 }
 
 #[derive(uniffi::Object)]
@@ -254,6 +349,7 @@ impl Vault {
                 has_password: h.has_password,
                 password_elsewhere: h.password_elsewhere,
                 encoding: h.encoding.to_string(),
+                icon: host_icon(h.appearance),
             })
             .collect()
     }
@@ -275,6 +371,7 @@ impl Vault {
                 CredentialChoice::Key { id } => VaultCredential::Key(id),
                 CredentialChoice::Identity { id } => VaultCredential::Identity(id),
             },
+            icon: input.icon.map(icon_choice),
         };
         let now = now_ms();
         self.update(|r| {
@@ -282,6 +379,17 @@ impl Vault {
             r.state = apply_batch(&r.state, &r.device_id, now, &ms).map_err(vault_err)?;
             Ok(id)
         })
+    }
+
+    /// Stores the OS detection found on a host. Returns whether anything
+    /// changed (an unknown name or the stored value change nothing).
+    pub fn record_detected_os(&self, host_id: String, os: String) -> Result<bool, FfiError> {
+        let ms = host_icon::detected_os_mutations(&self.inner.lock().unwrap().state, &host_id, &os);
+        if ms.is_empty() {
+            return Ok(false);
+        }
+        self.apply(|s| Ok(host_icon::detected_os_mutations(s, &host_id, &os)))?;
+        Ok(true)
     }
 
     pub fn delete_host(&self, id: String) -> Result<(), FfiError> {
@@ -504,6 +612,7 @@ mod tests {
             auth_method: "password".into(),
             password: pw,
             credential: CredentialChoice::Manual,
+            icon: None,
         }
     }
 

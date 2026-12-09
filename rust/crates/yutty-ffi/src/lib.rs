@@ -12,6 +12,7 @@ use tokio::runtime::Runtime;
 mod forward;
 mod groups;
 mod library;
+mod local;
 mod sftp;
 mod ssh;
 mod sync;

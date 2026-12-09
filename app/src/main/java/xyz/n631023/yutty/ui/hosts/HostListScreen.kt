@@ -2,6 +2,19 @@ package xyz.n631023.yutty.ui.hosts
 
 import xyz.n631023.yutty.data.GroupSummary
 import androidx.compose.animation.Crossfade
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.expandHorizontally
@@ -18,10 +31,8 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -34,23 +45,18 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -71,7 +77,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -102,8 +107,6 @@ import xyz.n631023.yutty.ui.sync.syncMessage
 import xyz.n631023.yutty.AppGraph
 import xyz.n631023.yutty.R
 import xyz.n631023.yutty.data.HostSummary
-import xyz.n631023.yutty.session.SessionState
-import xyz.n631023.yutty.session.TerminalSession
 import xyz.n631023.yutty.ui.common.routeText
 import xyz.n631023.yutty.ui.common.sharedHostElement
 import xyz.n631023.yutty.ui.files.FileIcons
@@ -168,7 +171,6 @@ class HostListViewModel(private val graph: AppGraph) : ViewModel() {
     }.flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), HostListState())
 
-    val sessions = graph.sessions.sessions
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -180,21 +182,26 @@ fun HostListScreen(
     onEdit: (String?) -> Unit,
     onOpenGroup: (String) -> Unit,
     onEditGroup: (String) -> Unit,
-    onSettings: () -> Unit,
-    onKeychain: () -> Unit,
     onSyncSettings: () -> Unit,
-    onForwarding: () -> Unit,
+    onBack: () -> Unit,
     vm: HostListViewModel = viewModel { HostListViewModel(graph) },
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
     val query by vm.query.collectAsStateWithLifecycle()
     // The one host whose edit button is showing, if any.
     var revealedHost by rememberSaveable { mutableStateOf<String?>(null) }
-    val sessions by vm.sessions.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
-    val scroll = TopAppBarDefaults.enterAlwaysScrollBehavior()
+    // Pinned: the bar stays put and only tints once the list scrolls under it.
+    val scroll = TopAppBarDefaults.pinnedScrollBehavior()
+    // Search hides behind a button; it stays open while there is a query.
+    var searchOpen by rememberSaveable { mutableStateOf(query.isNotEmpty()) }
+    val closeSearch = {
+        searchOpen = false
+        vm.query.value = ""
+    }
+    BackHandler(enabled = searchOpen, onBack = closeSearch)
     val syncState by vm.sync.collectAsStateWithLifecycle()
     val pullState = rememberPullToRefreshState()
     var pulling by remember { mutableStateOf(false) }
@@ -208,16 +215,31 @@ fun HostListScreen(
         modifier = Modifier.nestedScroll(scroll.nestedScrollConnection),
         topBar = {
             TopAppBar(
-                title = { Text(stringResource(R.string.hosts_title)) },
+                title = {
+                    AnimatedContent(searchOpen, transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "search") { open ->
+                        if (open) {
+                            SearchField(query, onChange = { vm.query.value = it })
+                        } else {
+                            Text(stringResource(R.string.hosts_title))
+                        }
+                    }
+                },
+                navigationIcon = {
+                    IconButton(onClick = if (searchOpen) closeSearch else onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.back))
+                    }
+                },
                 actions = {
-                    IconButton(onClick = onForwarding) {
-                        Icon(FileIcons.Forwarding, contentDescription = stringResource(R.string.forwarding_title))
-                    }
-                    IconButton(onClick = onKeychain) {
-                        Icon(Icons.Filled.Lock, contentDescription = stringResource(R.string.keychain_title))
-                    }
-                    IconButton(onClick = onSettings) {
-                        Icon(Icons.Filled.Settings, contentDescription = stringResource(R.string.settings_title))
+                    if (searchOpen) {
+                        AnimatedVisibility(query.isNotEmpty(), enter = fadeIn() + scaleIn(), exit = fadeOut() + scaleOut()) {
+                            IconButton(onClick = { vm.query.value = "" }) {
+                                Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.hosts_search_clear))
+                            }
+                        }
+                    } else {
+                        IconButton(onClick = { searchOpen = true }) {
+                            Icon(Icons.Filled.Search, contentDescription = stringResource(R.string.hosts_search))
+                        }
                     }
                 },
                 scrollBehavior = scroll,
@@ -268,29 +290,6 @@ fun HostListScreen(
                 ),
                 modifier = Modifier.fillMaxSize(),
             ) {
-                item(key = "search", contentType = "search") {
-                    OutlinedTextField(
-                        value = query,
-                        onValueChange = { vm.query.value = it },
-                        placeholder = { Text(stringResource(R.string.hosts_search)) },
-                        leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-                        trailingIcon = {
-                            AnimatedVisibility(query.isNotEmpty(), enter = fadeIn() + scaleIn(), exit = fadeOut() + scaleOut()) {
-                                IconButton(onClick = { vm.query.value = "" }) {
-                                    Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.hosts_search_clear))
-                                }
-                            }
-                        },
-                        singleLine = true,
-                        shape = RoundedCornerShape(28.dp),
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-                    )
-                }
-                if (sessions.isNotEmpty()) {
-                    item(key = "sessions", contentType = "sessions") {
-                        SessionStrip(sessions, onOpen = onOpenSession)
-                    }
-                }
                 if (state.loaded && state.total == 0) {
                     item(key = "empty", contentType = "empty") { EmptyHosts() }
                 }
@@ -341,6 +340,29 @@ fun HostListScreen(
             }
         }
     }
+}
+
+/** The query, typed into the top bar; takes focus and the keyboard on opening. */
+@Composable
+private fun SearchField(query: String, onChange: (String) -> Unit) {
+    val focus = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    LaunchedEffect(Unit) { focus.requestFocus() }
+    TextField(
+        value = query,
+        onValueChange = onChange,
+        placeholder = { Text(stringResource(R.string.hosts_search)) },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search, autoCorrectEnabled = false),
+        keyboardActions = KeyboardActions(onSearch = { keyboard?.hide() }),
+        colors = TextFieldDefaults.colors(
+            focusedContainerColor = Color.Transparent,
+            unfocusedContainerColor = Color.Transparent,
+            focusedIndicatorColor = Color.Transparent,
+            unfocusedIndicatorColor = Color.Transparent,
+        ),
+        modifier = Modifier.fillMaxWidth().focusRequester(focus),
+    )
 }
 
 /** A small heading inside the list. */
@@ -433,9 +455,8 @@ internal fun HostRow(
             .alpha(if (host.supported) 1f else 0.5f)
             .padding(start = 16.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
     ) {
-        Avatar(
-            host.title,
-            host.id,
+        HostAvatar(
+            host.icon,
             Modifier
                 .sharedHostElement("avatar-${host.id}")
                 .clip(RoundedCornerShape(13.dp))
@@ -480,76 +501,6 @@ internal fun HostRow(
             IconButton(onClick = onEdit) {
                 Icon(Icons.Filled.Edit, contentDescription = stringResource(R.string.edit_title))
             }
-        }
-    }
-}
-
-private val avatarColors = listOf(
-    Color(0xFF5B7FFF), Color(0xFF2EB67D), Color(0xFFE0A100), Color(0xFFE5484D),
-    Color(0xFF8E4EC6), Color(0xFF12A5B8), Color(0xFFD9468F), Color(0xFF6E7B8B),
-)
-
-@Composable
-fun Avatar(title: String, seed: String, modifier: Modifier = Modifier, size: Int = 44) {
-    val color = avatarColors[(seed.hashCode() and Int.MAX_VALUE) % avatarColors.size]
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier = modifier
-            .size(size.dp)
-            .clip(RoundedCornerShape((size * 0.3f).dp))
-            .background(color),
-    ) {
-        Text(
-            title.trim().take(1).uppercase().ifEmpty { "?" },
-            color = Color.White,
-            fontWeight = FontWeight.SemiBold,
-            style = MaterialTheme.typography.titleMedium,
-        )
-    }
-}
-
-@Composable
-private fun SessionStrip(sessions: List<TerminalSession>, onOpen: (String) -> Unit) {
-    Column(Modifier.padding(top = 8.dp)) {
-        Text(
-            stringResource(R.string.sessions_title),
-            style = MaterialTheme.typography.labelLarge,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
-        )
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            items(sessions, key = { it.id }) { s -> SessionChip(s, onClick = { onOpen(s.id) }, Modifier.animateItem()) }
-        }
-    }
-}
-
-@Composable
-private fun SessionChip(session: TerminalSession, onClick: () -> Unit, modifier: Modifier = Modifier) {
-    val state by session.state.collectAsStateWithLifecycle()
-    val dot by animateColorAsState(
-        when (state) {
-            is SessionState.Connected -> Color(0xFF2EB67D)
-            is SessionState.Connecting -> Color(0xFFE0A100)
-            is SessionState.Ended -> Color(0xFF8A8F98)
-        },
-        label = "session-dot",
-    )
-    Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.secondaryContainer,
-        modifier = modifier,
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-        ) {
-            Box(Modifier.size(8.dp).clip(CircleShape).background(dot))
-            Spacer(Modifier.width(8.dp))
-            Text(session.host.title, style = MaterialTheme.typography.labelLarge, maxLines = 1)
         }
     }
 }

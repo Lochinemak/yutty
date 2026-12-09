@@ -16,6 +16,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import xyz.n631023.yutty.core.CredentialChoice
 import xyz.n631023.yutty.core.HostInput
+import xyz.n631023.yutty.core.IconChoice
 import xyz.n631023.yutty.core.HostRecord
 import xyz.n631023.yutty.core.SnippetRecord
 import xyz.n631023.yutty.core.ConflictRecord
@@ -154,6 +155,10 @@ class VaultRepository(private val vault: CompletableDeferred<Vault>, scope: Coro
                 hasStoredPassword = it.hasPassword,
                 keyId = it.keyId,
                 identityId = it.identityId,
+                iconSource = it.icon.source,
+                iconColor = it.icon.color,
+                detectedOs = it.icon.detectedOs,
+                manualOs = it.icon.manualOs,
             )
         }
     }
@@ -180,11 +185,25 @@ class VaultRepository(private val vault: CompletableDeferred<Vault>, scope: Coro
                     edited.authMode == AuthMode.Key && edited.keyId != null -> CredentialChoice.Key(edited.keyId)
                     else -> CredentialChoice.Manual
                 },
+                // Untouched, the icon fields stay as they are.
+                icon = if (edited.id == null || edited.iconSource != original.iconSource || edited.iconColor != original.iconColor) {
+                    IconChoice(edited.iconSource, edited.iconColor)
+                } else {
+                    null
+                },
             ),
         )
     }
 
     override suspend fun delete(id: String) = write { it.deleteHost(id) }
+
+    override suspend fun recordDetectedOs(id: String, os: String) = withContext(Dispatchers.IO) {
+        val v = vault.await()
+        if (v.recordDetectedOs(id, os)) {
+            refresh(v)
+            changes.tryEmit(Unit)
+        }
+    }
 
     // ------------------------------------------------------------- keychain
 
@@ -288,6 +307,7 @@ class VaultRepository(private val vault: CompletableDeferred<Vault>, scope: Coro
             jumpHosts = jumpHosts,
             proxy = proxy,
             encoding = encoding,
+            icon = icon,
         )
     }
 }

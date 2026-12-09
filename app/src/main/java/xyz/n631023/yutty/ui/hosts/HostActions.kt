@@ -19,6 +19,7 @@ import kotlinx.coroutines.launch
 import xyz.n631023.yutty.AppGraph
 import xyz.n631023.yutty.R
 import xyz.n631023.yutty.data.HostSummary
+import xyz.n631023.yutty.data.LocalTerminal
 
 /** Opening a host's terminal or files, shared by the host list and group pages. */
 @Stable
@@ -43,7 +44,7 @@ fun rememberHostActions(
     val openFiles by rememberUpdatedState(onOpenFiles)
     return remember(graph) {
         fun usable(host: HostSummary): Boolean {
-            if (!host.supported) {
+            if (!host.supported && host.protocol != LocalTerminal.PROTOCOL) {
                 scope.launch { snackbar.showSnackbar(unsupported.format(host.protocol)) }
                 return false
             }

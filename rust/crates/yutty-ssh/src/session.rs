@@ -1,7 +1,7 @@
 //! Connect, authenticate, open an interactive shell, and move bytes.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::future::Future;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -291,6 +291,8 @@ struct ConnInner {
     jumps: Vec<client::Handle<Client>>,
     remote: Arc<RemoteForwards>,
     leases: AtomicUsize,
+    /// The target's identification line (`SSH-2.0-…`).
+    ident: Arc<OnceLock<String>>,
 }
 
 /// One user of a [`Connection`].
@@ -352,6 +354,38 @@ impl Connection {
         for jump in self.inner.jumps.iter().rev() {
             let _ = jump.disconnect(russh::Disconnect::ByApplication, "", "en").await;
         }
+    }
+
+    /// The server's identification line, e.g. `SSH-2.0-OpenSSH_9.6`.
+    pub fn server_ident(&self) -> Option<&str> {
+        self.inner.ident.get().map(String::as_str)
+    }
+
+    /// Runs `command` on a new exec channel and returns its standard
+    /// output, at most `limit` bytes. Gives up after `timeout`.
+    pub async fn exec_capture(&self, command: &str, limit: usize, timeout: Duration) -> Result<Vec<u8>, SshError> {
+        let run = async {
+            let mut channel = self.inner.handle.channel_open_session().await?;
+            channel.exec(true, command).await?;
+            let mut out = Vec::new();
+            while let Some(msg) = channel.wait().await {
+                match msg {
+                    ChannelMsg::Data { data } => {
+                        out.extend_from_slice(&data);
+                        if out.len() >= limit {
+                            out.truncate(limit);
+                            break;
+                        }
+                    }
+                    ChannelMsg::Failure => return Err(SshError::Protocol("exec refused".into())),
+                    ChannelMsg::Eof | ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+            let _ = channel.close().await;
+            Ok(out)
+        };
+        tokio::time::timeout(timeout, run).await.map_err(|_| SshError::Timeout)?
     }
 
     pub(crate) fn remote_forwards(&self) -> &RemoteForwards {
@@ -447,6 +481,7 @@ pub async fn connect_route(
     let total = hops.len();
     let mut jumps: Vec<client::Handle<Client>> = Vec::new();
     let mut remote = None;
+    let mut ident = None;
     for (i, spec) in hops.into_iter().enumerate() {
         if total > 1 {
             prompter.hop(i, total, &spec.host);
@@ -454,9 +489,10 @@ pub async fn connect_route(
         let host = spec.host.clone();
         let r = connect_hop(spec, i, proxy.as_ref(), jumps.last(), &known_hosts, &prompter, &clock, now_ms).await;
         match r {
-            Ok((h, r)) => {
+            Ok((h, r, id)) => {
                 jumps.push(h);
                 remote = Some(r);
+                ident = Some(id);
             }
             Err(e) => {
                 for j in jumps.iter().rev() {
@@ -477,6 +513,7 @@ pub async fn connect_route(
             jumps,
             remote: remote.expect("the target was connected"),
             leases: AtomicUsize::new(0),
+            ident: ident.expect("the target was connected"),
         }),
     })
 }
@@ -491,7 +528,7 @@ async fn connect_hop(
     prompter: &Arc<dyn Prompter>,
     clock: &PauseClock,
     now_ms: u64,
-) -> Result<(client::Handle<Client>, Arc<RemoteForwards>), SshError> {
+) -> Result<(client::Handle<Client>, Arc<RemoteForwards>, Arc<OnceLock<String>>), SshError> {
     let mut config = client::Config {
         keepalive_interval: spec.keepalive_interval,
         keepalive_max: spec.keepalive_max,
@@ -506,7 +543,9 @@ async fn connect_hop(
 
     let verdict = Arc::new(StdMutex::new(None));
     let remote = Arc::new(RemoteForwards::default());
+    let ident = Arc::new(OnceLock::new());
     let client = Client {
+        ident: ident.clone(),
         host: spec.host.clone(),
         port: spec.port,
         known_hosts: known_hosts.clone(),
@@ -546,7 +585,7 @@ async fn connect_hop(
 
     prompter.stage(Stage::Authenticating);
     clock.timeout(AUTH_TIMEOUT, authenticate(&mut handle, &spec, prompter.as_ref())).await??;
-    Ok((handle, remote))
+    Ok((handle, remote, ident))
 }
 
 trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
@@ -838,10 +877,24 @@ pub(crate) struct Client {
     /// `Some(false)` once the user rejected the key.
     verdict: Arc<StdMutex<Option<bool>>>,
     remote: Arc<RemoteForwards>,
+    ident: Arc<OnceLock<String>>,
 }
 
 impl client::Handler for Client {
     type Error = russh::Error;
+
+    // The first channel (the shell, SFTP or a forward) records the
+    // server's identification line; kex_done's types are not public.
+    async fn channel_open_confirmation(
+        &mut self,
+        _id: russh::ChannelId,
+        _max_packet_size: u32,
+        _window_size: u32,
+        session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let _ = self.ident.set(String::from_utf8_lossy(session.remote_sshid()).trim().to_string());
+        Ok(())
+    }
 
     async fn server_channel_open_forwarded_tcpip(
         &mut self,

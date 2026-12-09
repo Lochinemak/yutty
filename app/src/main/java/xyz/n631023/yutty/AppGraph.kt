@@ -13,6 +13,8 @@ import xyz.n631023.yutty.core.Vault
 import xyz.n631023.yutty.data.AppSettings
 import xyz.n631023.yutty.data.HostRepository
 import xyz.n631023.yutty.data.Keychain
+import xyz.n631023.yutty.data.KnownHostsStore
+import xyz.n631023.yutty.data.RecentConnections
 import xyz.n631023.yutty.data.SyncRepository
 import xyz.n631023.yutty.data.AppLock
 import xyz.n631023.yutty.data.VaultRepository
@@ -38,6 +40,8 @@ class AppGraph(context: Context, scope: CoroutineScope) {
     val snippets = repository.snippets
     val conflictCount = repository.conflicts
     val vaultData: VaultRepository = repository
+    val knownHosts = KnownHostsStore(core, scope)
+    val recents = RecentConnections(context, scope)
     val sync = SyncRepository(
         vault,
         repository,
@@ -47,7 +51,11 @@ class AppGraph(context: Context, scope: CoroutineScope) {
         appVersion = "Yutty ${BuildConfig.VERSION_NAME}",
         driveAuth = driveAuth,
     )
-    val sessions = SessionRegistry(context, core, vault, { settings.terminal.value }, scope, settings::encodingFor)
+    val sessions = SessionRegistry(
+        context, core, vault, { settings.terminal.value }, scope, settings::encodingFor,
+        onOsDetected = repository::recordDetectedOs,
+        onOpened = { recents.record(it) },
+    )
 
     init {
         val app = context.applicationContext

@@ -54,6 +54,7 @@ desktop's v1 "smart merge" for non-convergent devices.
 | [terminal.md](terminal.md) | Snippets (fields, the exact bytes a snippet is typed as) and terminal encodings (`charset` → UTF-8 or GB18030). |
 | [conflicts.md](conflicts.md) | Which concurrent writes the desktop lists as conflicts, in what order, which are secret, and how picking one resolves it. |
 | [groups.md](groups.md) | Host groups: the tree, and what renaming or moving a group writes |
+| [host-icons.md](host-icons.md) | Host icons: the detected OS, a manual OS or symbol, the icon colour, and how detection runs after login |
 
 Each document ends with an "Edge cases & test ideas" section listing inputs to
 run against the desktop oracle.

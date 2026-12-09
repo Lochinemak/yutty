@@ -221,6 +221,20 @@ impl Core {
         Ok(SftpSession::new(sftp))
     }
 
+    /// Starts a shell on the phone itself, in `home` (the app's files
+    /// directory), with the app's own permissions.
+    pub fn open_local_shell(&self, home: String, options: SessionOptions) -> Result<Arc<SshSession>, FfiError> {
+        let shell = crate::local::LocalShell::start(crate::local::LocalSpec {
+            shell: crate::local::default_shell(),
+            home,
+            cols: options.cols,
+            rows: options.rows,
+            env: options.env.into_iter().map(|e| (e.name, e.value)).collect(),
+        })
+        .map_err(io)?;
+        Ok(Arc::new(SshSession { backend: Backend::Local(shell) }))
+    }
+
     pub fn known_hosts(&self) -> Vec<KnownHostRecord> {
         self.known_hosts
             .lock()
@@ -323,13 +337,28 @@ impl Core {
         prompts.stage(ConnectStage::OpeningShell);
         let shell = on_runtime(async move { conn.open_shell(&shell).await }).await?;
         prompts.stage(ConnectStage::Ready);
-        Ok(Arc::new(SshSession { shell }))
+        Ok(Arc::new(SshSession { backend: Backend::Ssh(shell) }))
     }
 }
 
+/// An interactive terminal: an SSH shell, or a shell on the phone itself.
 #[derive(uniffi::Object)]
 pub struct SshSession {
-    shell: Shell,
+    backend: Backend,
+}
+
+enum Backend {
+    Ssh(Shell),
+    Local(crate::local::LocalShell),
+}
+
+impl SshSession {
+    fn ssh(&self) -> Option<&Shell> {
+        match &self.backend {
+            Backend::Ssh(s) => Some(s),
+            Backend::Local(_) => None,
+        }
+    }
 }
 
 #[uniffi::export]
@@ -337,7 +366,11 @@ impl SshSession {
     /// Next output event. Runs on the caller's executor: the underlying
     /// queue is runtime-agnostic, so there is no thread hop per chunk.
     pub async fn read(&self) -> SessionEvent {
-        match self.shell.read().await {
+        let chunk = match &self.backend {
+            Backend::Ssh(s) => s.read().await,
+            Backend::Local(l) => l.read().await,
+        };
+        match chunk {
             Chunk::Data(bytes) => SessionEvent::Data { bytes },
             Chunk::Exit(code) => SessionEvent::Exit { code },
             Chunk::Closed => SessionEvent::Closed,
@@ -346,24 +379,60 @@ impl SshSession {
 
     /// Queues input; never blocks.
     pub fn write(&self, data: Vec<u8>) {
-        self.shell.write(data);
+        match &self.backend {
+            Backend::Ssh(s) => s.write(data),
+            Backend::Local(l) => l.write(data),
+        }
     }
 
     pub fn resize(&self, cols: u32, rows: u32) {
-        self.shell.resize(cols, rows);
+        match &self.backend {
+            Backend::Ssh(s) => s.resize(cols, rows),
+            Backend::Local(l) => l.resize(cols, rows),
+        }
     }
 
-    /// Sends EOF and disconnects. Like `read`, this only touches
-    /// runtime-agnostic channels, so it runs on the caller's executor.
-    /// (Not named `close`: that clashes with Kotlin's `AutoCloseable`.)
+    /// Sends EOF and disconnects (a local shell is hung up on). Like `read`,
+    /// this only touches runtime-agnostic channels, so it runs on the
+    /// caller's executor. (Not named `close`: that clashes with Kotlin's
+    /// `AutoCloseable`.)
     pub async fn disconnect(&self) {
-        self.shell.close().await;
+        match &self.backend {
+            Backend::Ssh(s) => s.close().await,
+            Backend::Local(l) => l.close(),
+        }
+    }
+
+    /// Finds out which OS the server runs, the way the desktop does: from
+    /// the identification line, else with one short command on this
+    /// connection (unless `skip_probe`, or the server allows only one
+    /// channel). An OS id, or `None` when nothing was learned (always for
+    /// a local shell).
+    pub async fn detect_os(&self, skip_probe: bool) -> Option<String> {
+        use yutty_vault::host_icon;
+        let conn = self.ssh()?.connection().clone();
+        let ident = conn.server_ident().unwrap_or_default().to_string();
+        match host_icon::detect_plan(&ident, skip_probe) {
+            host_icon::Detect::Known(os) => return Some(os.into()),
+            host_icon::Detect::Nothing => return None,
+            host_icon::Detect::Probe => {}
+        }
+        let out = on_runtime(async move {
+            conn.exec_capture(host_icon::PROBE_COMMAND, 256 * 1024, std::time::Duration::from_secs(8)).await
+        })
+        .await
+        .ok()?;
+        host_icon::os_from_probe(&String::from_utf8_lossy(&out)).map(String::from)
     }
 
     /// Opens SFTP on this session's connection: no second login. The
     /// connection stays up until both the shell and the SFTP session close.
     pub async fn open_sftp(&self) -> Result<Arc<SftpSession>, FfiError> {
-        let conn = self.shell.connection().clone();
+        let conn = self
+            .ssh()
+            .ok_or_else(|| FfiError::Protocol { detail: "a local terminal has no SFTP".into() })?
+            .connection()
+            .clone();
         let sftp = on_runtime(async move { conn.open_sftp().await }).await?;
         Ok(SftpSession::new(sftp))
     }

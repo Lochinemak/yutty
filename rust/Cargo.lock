@@ -2797,6 +2797,7 @@ name = "yutty-ffi"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "libc",
  "rand",
  "russh",
  "serde_json",

@@ -95,7 +95,8 @@ import xyz.n631023.yutty.session.SessionState
 import xyz.n631023.yutty.session.TerminalSession
 import xyz.n631023.yutty.ui.common.sharedHostElement
 import xyz.n631023.yutty.ui.files.FileIcons
-import xyz.n631023.yutty.ui.hosts.Avatar
+import xyz.n631023.yutty.core.HostIcon
+import xyz.n631023.yutty.ui.hosts.HostAvatar
 
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -106,6 +107,9 @@ fun TerminalScreen(graph: AppGraph, initialSessionId: String, onExit: () -> Unit
     val theme = terminalTheme(prefs.themeId)
     val modifiers = remember { StickyModifiers() }
     val snippets by graph.snippets.collectAsStateWithLifecycle()
+    val hostList by graph.hosts.hosts.collectAsStateWithLifecycle()
+    // Live icons: detection may update a host after its tab opened.
+    val icons = remember(hostList) { hostList.associate { it.id to it.icon } }
     var showSnippets by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
 
@@ -178,6 +182,7 @@ fun TerminalScreen(graph: AppGraph, initialSessionId: String, onExit: () -> Unit
                 sessions = sessions,
                 current = pager.currentPage,
                 theme = theme,
+                icons = icons,
                 onBack = onExit,
                 onSelect = { scope.launch { pager.animateScrollToPage(it) } },
                 onFiles = { onOpenFiles(graph.sessions.openFiles(current.host, terminal = current).id) },
@@ -223,6 +228,7 @@ private fun SessionBar(
     sessions: List<TerminalSession>,
     current: Int,
     theme: TerminalTheme,
+    icons: Map<String, HostIcon>,
     onBack: () -> Unit,
     onSelect: (Int) -> Unit,
     onFiles: () -> Unit,
@@ -245,10 +251,10 @@ private fun SessionBar(
                 modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
             ) {
                 sessions.forEachIndexed { i, s ->
-                    SessionChip(s, selected = i == current, theme = theme, onClick = { onSelect(i) }, onClose = onClose)
+                    SessionChip(s, icons[s.host.id] ?: s.host.icon, selected = i == current, theme = theme, onClick = { onSelect(i) }, onClose = onClose)
                 }
             }
-            if (state is SessionState.Connected) {
+            if (state is SessionState.Connected && session.host.supported) {
                 IconButton(onClick = onFiles) {
                     Icon(FileIcons.Folder, contentDescription = stringResource(R.string.files_title))
                 }
@@ -285,6 +291,7 @@ private fun SessionBar(
 @Composable
 private fun SessionChip(
     session: TerminalSession,
+    icon: HostIcon,
     selected: Boolean,
     theme: TerminalTheme,
     onClick: () -> Unit,
@@ -307,9 +314,8 @@ private fun SessionChip(
             .padding(start = 6.dp, end = if (selected) 2.dp else 12.dp),
     ) {
         Box(contentAlignment = Alignment.BottomEnd) {
-            Avatar(
-                session.host.title,
-                session.host.id,
+            HostAvatar(
+                icon,
                 if (selected) Modifier.sharedHostElement("avatar-${session.host.id}") else Modifier,
                 size = 24,
             )

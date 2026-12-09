@@ -3,6 +3,7 @@ pub mod crdt;
 pub mod envelope;
 pub mod forwarding;
 pub mod groups;
+pub mod host_icon;
 pub mod hosts;
 pub mod json;
 pub mod keys;
