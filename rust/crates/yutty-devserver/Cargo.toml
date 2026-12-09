@@ -4,6 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "Dev-only SSH server with a scripted fake shell, for trying the app on an emulator. Never spawns a real shell."
 
 [dependencies]

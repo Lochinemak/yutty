@@ -1,0 +1,8 @@
+Yutty
+Copyright 2026 geneyuriy
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Yutty is an independent implementation. It is not derived from Netcatty's
+source code; it interoperates with Netcatty only through the documented sync
+file format (docs/protocol/).

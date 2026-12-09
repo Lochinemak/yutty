@@ -1,3 +1,23 @@
+/**
+ * The version comes from the release tag: CI passes `-Pyutty.version=1.2.3`
+ * for tag `v1.2.3`. Local builds are `0.0.0-dev`.
+ */
+val appVersion: String = (findProperty("yutty.version") as String?)?.removePrefix("v") ?: "0.0.0-dev"
+val appVersionCode: Int = Regex("""^(\d+)\.(\d+)\.(\d+)$""").matchEntire(appVersion)
+    ?.destructured
+    ?.let { (major, minor, patch) ->
+        require(minor.toInt() < 1000 && patch.toInt() < 1000) { "version part over 999: $appVersion" }
+        major.toInt() * 1_000_000 + minor.toInt() * 1_000 + patch.toInt()
+    }
+    ?: 1
+
+/**
+ * Release signing, only where the key is: CI writes the keystore from a
+ * secret and passes its location and passwords in these variables. Without
+ * them a release build comes out unsigned.
+ */
+val releaseKeystore: String? = System.getenv("YUTTY_KEYSTORE")?.takeIf { it.isNotBlank() }
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -18,8 +38,8 @@ android {
         applicationId = "xyz.n631023.yutty"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = appVersionCode
+        versionName = appVersion
 
         // The Rust core is built for these two only (see core/build.gradle.kts).
         ndk {
@@ -27,8 +47,20 @@ android {
         }
     }
 
+    signingConfigs {
+        if (releaseKeystore != null) {
+            create("release") {
+                storeFile = file(releaseKeystore)
+                storePassword = System.getenv("YUTTY_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("YUTTY_KEY_ALIAS")
+                keyPassword = System.getenv("YUTTY_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
+            if (releaseKeystore != null) signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")

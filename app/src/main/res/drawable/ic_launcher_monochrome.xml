@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Themed-icon variant: the same shapes in one colour. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:pathData="M37,35 L52,52 L67,35 M52,52 L52,73"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="8.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:pathData="M61,67.5h12a2,2 0,0 1,2 2v3.5a2,2 0,0 1,-2 2h-12a2,2 0,0 1,-2 -2v-3.5a2,2 0,0 1,2 -2z"
+        android:fillColor="#FF000000" />
+</vector>

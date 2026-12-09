@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A "Y" drawn as a prompt chevron pointing down on a stem, and a cursor
+     block beside it. Everything stays inside the 66dp safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:pathData="M37,35 L52,52 L67,35 M52,52 L52,73"
+        android:strokeColor="#FFF5F7FF"
+        android:strokeWidth="8.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:pathData="M61,67.5h12a2,2 0,0 1,2 2v3.5a2,2 0,0 1,-2 2h-12a2,2 0,0 1,-2 -2v-3.5a2,2 0,0 1,2 -2z"
+        android:fillColor="#FF6EE7B7" />
+</vector>
