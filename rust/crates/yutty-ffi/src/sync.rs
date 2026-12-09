@@ -1,7 +1,10 @@
-//! Sync with S3: pull (M3) and write-back (M4). Settings, the master password and the last
-//! result live in the replica's device-local area, sealed with it; they
-//! never enter the shared state. Kotlin sends the signed request and hands
-//! the response back, so the secret key and master password stay here.
+//! Sync with S3 (M3, M4) or Google Drive (M7). Settings, the master
+//! password and the last result live in the replica's device-local area,
+//! sealed with it; they never enter the shared state. Kotlin sends the
+//! requests and hands the responses back: for S3 Rust signs them, so the
+//! secret key stays here; for Drive Kotlin holds the OAuth token (Play
+//! services issues it) and Rust only sees the file. The master password
+//! stays here either way.
 
 use std::collections::BTreeMap;
 
@@ -42,6 +45,32 @@ pub struct S3SettingsInput {
     pub secret_access_key: PasswordChange,
     pub session_token: PasswordChange,
     pub master_password: PasswordChange,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SyncProvider {
+    S3,
+    GoogleDrive,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct DriveSettings {
+    /// The Google account (email) the vault is read with.
+    pub account: String,
+    pub has_master_password: bool,
+}
+
+/// What Kotlin found in Drive's `appDataFolder`.
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum DriveDownload {
+    /// No `netcatty-vault.json`: the desktop has not synced to this account.
+    Missing,
+    /// The file's `md5Checksum` matches [`Vault::drive_known_checksum`].
+    Unchanged,
+    /// The file (the first one listed, as the desktop picks it). `others` is
+    /// how many more files share its name: Yutty never writes then, since
+    /// it cannot know which one the desktop will read next.
+    File { bytes: Vec<u8>, checksum: Option<String>, others: u32 },
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -87,6 +116,10 @@ pub enum SyncStep {
     Refetch,
     /// Send this `PUT`, then hand the response to `s3_upload_result`.
     Upload { request: HttpRequest, body: Vec<u8>, conditional: bool },
+    /// Drive: replace the file's content with `body` (unconditionally: Drive
+    /// v3 has no preconditions), then hand the response to
+    /// `drive_upload_result`.
+    Put { body: Vec<u8> },
     /// The upload would delete these for every device; ask, then run the
     /// cycle again with `token`.
     ConfirmDeletions { items: Vec<DeletionRecord>, token: String },
@@ -103,6 +136,7 @@ pub enum UploadOutcome {
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct SyncStatus {
     pub configured: bool,
+    pub provider: Option<SyncProvider>,
     pub upload_enabled: bool,
     /// This device has changes the store does not have yet (as of the last
     /// file read). `None` until a file was read.
@@ -161,6 +195,41 @@ fn config(sec: &Map<String, Value>) -> Option<S3Config> {
     })
 }
 
+/// The store in use. Settings saved before M7 hold only `s3`.
+fn provider(sec: &Map<String, Value>) -> Option<SyncProvider> {
+    match sec.get("provider").and_then(Value::as_str) {
+        Some("gdrive") => drive_account(sec).map(|_| SyncProvider::GoogleDrive),
+        Some("s3") | None => config(sec).map(|_| SyncProvider::S3),
+        Some(_) => None,
+    }
+}
+
+fn drive_account(sec: &Map<String, Value>) -> Option<String> {
+    text(sec.get("gdrive")?.as_object()?, "account")
+}
+
+fn require(sec: &Map<String, Value>, p: SyncProvider) -> Result<(), FfiError> {
+    match provider(sec) {
+        Some(q) if q == p => Ok(()),
+        _ => Err(sync_err("config", match p {
+            SyncProvider::S3 => "S3 is not set up",
+            SyncProvider::GoogleDrive => "Google Drive is not set up",
+        })),
+    }
+}
+
+fn set_master_password(sec: &mut Map<String, Value>, change: PasswordChange) -> bool {
+    match change {
+        PasswordChange::Keep => false,
+        PasswordChange::Set { value } => {
+            let changed = text(sec, "masterPassword").as_deref() != Some(value.as_str());
+            sec.insert("masterPassword".into(), json!(value));
+            changed
+        }
+        PasswordChange::Clear => sec.remove("masterPassword").is_some(),
+    }
+}
+
 fn record(sec: &mut Map<String, Value>, now: i64, result: Result<&str, &FfiError>) {
     let mut st = sec.get("status").and_then(Value::as_object).cloned().unwrap_or_default();
     st.insert("at".into(), json!(now));
@@ -191,6 +260,9 @@ impl Vault {
     pub fn s3_settings(&self) -> Option<S3Settings> {
         let r = self.inner.lock().unwrap();
         let sec = section(&r.local);
+        if provider(&sec) != Some(SyncProvider::S3) {
+            return None;
+        }
         let c = config(&sec)?;
         Some(S3Settings {
             endpoint: c.endpoint,
@@ -231,16 +303,11 @@ impl Vault {
             if let Some(v) = secret(input.session_token, "sessionToken") {
                 c.insert("sessionToken".into(), v);
             }
-            let mut changed = c != old;
-            match input.master_password {
-                PasswordChange::Keep => {}
-                PasswordChange::Set { value } => {
-                    changed |= text(&sec, "masterPassword").as_deref() != Some(value.as_str());
-                    sec.insert("masterPassword".into(), json!(value));
-                }
-                PasswordChange::Clear => changed |= sec.remove("masterPassword").is_some(),
-            }
+            let mut changed = c != old || provider(&sec) != Some(SyncProvider::S3);
+            changed |= set_master_password(&mut sec, input.master_password);
             sec.insert("s3".into(), Value::Object(c));
+            sec.insert("provider".into(), json!("s3"));
+            sec.remove("gdrive");
             if changed {
                 forget_remote(&mut sec);
             }
@@ -263,7 +330,8 @@ impl Vault {
         let sec = section(&r.local);
         let st = sec.get("status").and_then(Value::as_object).cloned().unwrap_or_default();
         SyncStatus {
-            configured: config(&sec).is_some() && text(&sec, "masterPassword").is_some(),
+            configured: provider(&sec).is_some() && text(&sec, "masterPassword").is_some(),
+            provider: provider(&sec),
             upload_enabled: upload_enabled(&sec),
             pending_changes: remote_vector(&sec).map(|v| !dominates(&v, &r.state.vector)),
             last_attempt_ms: st.get("at").and_then(Value::as_i64),
@@ -301,6 +369,7 @@ impl Vault {
     pub fn s3_download_request(&self, force: bool) -> Result<HttpRequest, FfiError> {
         let r = self.inner.lock().unwrap();
         let sec = section(&r.local);
+        require(&sec, SyncProvider::S3)?;
         let c = config(&sec).ok_or_else(|| sync_err("config", "S3 is not set up"))?;
         // A 304 is only useful when we know what the cached file held.
         let etag = if force || remote_vector(&sec).is_none() {
@@ -326,65 +395,101 @@ impl Vault {
         app_version: String,
         allowed_deletions: Option<String>,
     ) -> Result<SyncStep, FfiError> {
-        let now = now_ms();
+        let download = s3::classify_download(status, body).map_err(from_s3);
         let etag = etag.filter(|e| !e.is_empty());
-        let result = self.decide(status, body, device_name.as_deref(), &app_version, allowed_deletions.as_deref(), now);
-        let step = self.update(|r| {
+        self.sync_step(SyncProvider::S3, download, etag, 0, device_name, app_version, allowed_deletions)
+    }
+
+    /// Like [`Vault::s3_sync_step`], for what Kotlin read from Drive. Never
+    /// creates the file; never writes when several files share its name.
+    pub fn drive_sync_step(
+        &self,
+        download: DriveDownload,
+        device_name: Option<String>,
+        app_version: String,
+        allowed_deletions: Option<String>,
+    ) -> Result<SyncStep, FfiError> {
+        let (download, tag, others) = match download {
+            DriveDownload::Missing => (Download::Missing, None, 0),
+            DriveDownload::Unchanged => (Download::Unchanged, None, 0),
+            DriveDownload::File { bytes, checksum, others } => {
+                let d = if bytes.iter().all(u8::is_ascii_whitespace) { Download::Missing } else { Download::File(bytes) };
+                (d, checksum.filter(|c| !c.is_empty()), others)
+            }
+        };
+        self.sync_step(SyncProvider::GoogleDrive, Ok(download), tag, others, device_name, app_version, allowed_deletions)
+    }
+
+    /// The `md5Checksum` of the Drive file last read, when a metadata check
+    /// may stand in for a download (as S3's `If-None-Match`). `None` means
+    /// download it.
+    pub fn drive_known_checksum(&self) -> Option<String> {
+        let r = self.inner.lock().unwrap();
+        let sec = section(&r.local);
+        remote_vector(&sec)?;
+        sec.get("remote").and_then(|r| r.get("etag")).and_then(Value::as_str).map(String::from)
+    }
+
+    pub fn drive_settings(&self) -> Option<DriveSettings> {
+        let r = self.inner.lock().unwrap();
+        let sec = section(&r.local);
+        (provider(&sec) == Some(SyncProvider::GoogleDrive)).then(|| DriveSettings {
+            account: drive_account(&sec).unwrap_or_default(),
+            has_master_password: text(&sec, "masterPassword").is_some(),
+        })
+    }
+
+    /// Switches sync to Google Drive under `account`. A different account,
+    /// password or store forgets what was cached about the remote file.
+    pub fn save_drive_settings(&self, account: String, master_password: PasswordChange) -> Result<(), FfiError> {
+        let account = account.trim().to_string();
+        if account.is_empty() {
+            return Err(sync_err("config", "no Google account"));
+        }
+        self.update(|r| {
             let mut sec = section(&r.local);
-            let step = match &result {
-                Err(e) => {
-                    record(&mut sec, now, Err(e));
-                    None
-                }
-                Ok(Decision::Refetch) => Some(SyncStep::Refetch),
-                Ok(Decision::Unchanged) => {
-                    record(&mut sec, now, Ok("unchanged"));
-                    Some(SyncStep::Done { result: PullResult::Unchanged })
-                }
-                Ok(Decision::Opened { merged, remote, step }) => {
-                    let before = r.state.vector.clone();
-                    if let Some(m) = merged {
-                        // Into the current replica: edits made meanwhile stay.
-                        r.state = merge_states(&r.state, m).map_err(vault_err)?;
-                    }
-                    match remote {
-                        Some((vector, version)) => {
-                            sec.insert("remote".into(), json!({"etag": etag, "vector": vector, "version": version}));
-                        }
-                        None => forget_remote(&mut sec),
-                    }
-                    let uploaded = sec.get("uploaded").and_then(Value::as_bool).unwrap_or(false);
-                    let done = |sec: &mut Map<String, Value>, kind: &str, result: PullResult| {
-                        sec.remove("uploaded");
-                        record(sec, now, Ok(kind));
-                        SyncStep::Done { result }
-                    };
-                    Some(match step {
-                        Step::NoFile => done(&mut sec, "noFile", PullResult::NoFile),
-                        Step::OldFormat => done(&mut sec, "oldFormat", PullResult::OldFormat),
-                        Step::InSync if uploaded => done(&mut sec, "uploaded", PullResult::Uploaded),
-                        Step::InSync => {
-                            let changed = r.state.vector != before;
-                            done(&mut sec, "merged", PullResult::Merged { changed })
-                        }
-                        Step::ConfirmDeletions { deletions, token } => {
-                            record(&mut sec, now, Ok("confirm"));
-                            SyncStep::ConfirmDeletions { items: deletions.iter().map(record_of).collect(), token: token.clone() }
-                        }
-                        Step::Upload { bytes, .. } => {
-                            let c = config(&sec).ok_or_else(|| sync_err("config", "S3 is not set up"))?;
-                            let if_match = if sec.get("ifMatch").and_then(Value::as_bool) == Some(false) { None } else { etag.clone() };
-                            let req = s3::upload_request(&c, now / 1000, bytes, if_match.as_deref()).map_err(from_s3)?;
-                            SyncStep::Upload { request: http(req), body: bytes.clone(), conditional: if_match.is_some() }
-                        }
-                    })
-                }
-            };
+            let mut changed = drive_account(&sec).as_deref() != Some(account.as_str())
+                || provider(&sec) != Some(SyncProvider::GoogleDrive);
+            changed |= set_master_password(&mut sec, master_password);
+            sec.insert("gdrive".into(), json!({"account": account}));
+            sec.insert("provider".into(), json!("gdrive"));
+            sec.remove("s3");
+            sec.remove("ifMatch");
+            if changed {
+                forget_remote(&mut sec);
+            }
             r.local.insert(LOCAL_KEY.into(), Value::Object(sec));
-            Ok(step)
+            Ok(())
+        })
+    }
+
+    /// Reads the response to the content update of a [`SyncStep::Put`].
+    /// After `Stored`, read the file again to verify.
+    pub fn drive_upload_result(&self, status: u16, body: Vec<u8>) -> Result<UploadOutcome, FfiError> {
+        let now = now_ms();
+        let outcome = match status {
+            200..=299 => Ok(UploadOutcome::Stored),
+            404 => Err(sync_err("noFile", "the sync file was deleted while uploading")),
+            401 | 403 => Err(sync_err("credentials", drive_message(status, &body))),
+            _ => Err(sync_err("network", drive_message(status, &body))),
+        };
+        self.update(|r| {
+            let mut sec = section(&r.local);
+            match &outcome {
+                Ok(_) => {
+                    sec.insert("uploaded".into(), json!(true));
+                }
+                Err(e) => record(&mut sec, now, Err(e)),
+            }
+            r.local.insert(LOCAL_KEY.into(), Value::Object(sec));
+            Ok(())
         })?;
-        result?;
-        Ok(step.expect("a step for every successful decision"))
+        outcome
+    }
+
+    /// [`Vault::s3_adopt_remote`] for Drive, with a full download.
+    pub fn drive_adopt_remote(&self, bytes: Vec<u8>, checksum: Option<String>) -> Result<(), FfiError> {
+        self.adopt(SyncProvider::GoogleDrive, Ok(Download::File(bytes)), checksum)
     }
 
     /// Reads the response to an upload. `conditional` as in
@@ -422,20 +527,28 @@ impl Vault {
     /// device's changes that the store does not have are dropped. Takes the
     /// response to a forced download.
     pub fn s3_adopt_remote(&self, status: u16, body: Vec<u8>, etag: Option<String>) -> Result<(), FfiError> {
+        self.adopt(SyncProvider::S3, s3::classify_download(status, body).map_err(from_s3), etag)
+    }
+}
+
+impl Vault {
+    fn adopt(&self, p: SyncProvider, download: Result<Download, FfiError>, tag: Option<String>) -> Result<(), FfiError> {
         let now = now_ms();
-        let Download::File(bytes) = s3::classify_download(status, body).map_err(from_s3)? else {
+        let Download::File(bytes) = download? else {
             return Err(sync_err("noFile", "there is no vault in the store to use"));
         };
         let password = {
             let r = self.inner.lock().unwrap();
-            Zeroizing::new(text(&section(&r.local), "masterPassword").ok_or_else(|| sync_err("config", "no master password"))?)
+            let sec = section(&r.local);
+            require(&sec, p)?;
+            Zeroizing::new(text(&sec, "masterPassword").ok_or_else(|| sync_err("config", "no master password"))?)
         };
         let Remote::V2 { meta, state } = sync::open_remote(Some(&bytes), &password).map_err(from_sync)? else {
             return Err(sync_err("oldFormat", "the store holds an old-format vault"));
         };
         self.update(|r| {
             let mut sec = section(&r.local);
-            sec.insert("remote".into(), json!({"etag": etag.filter(|e| !e.is_empty()), "vector": state.vector, "version": meta.version}));
+            sec.insert("remote".into(), json!({"etag": tag.filter(|e| !e.is_empty()), "vector": state.vector, "version": meta.version}));
             sec.remove("uploaded");
             record(&mut sec, now, Ok("merged"));
             r.local.insert(LOCAL_KEY.into(), Value::Object(sec));
@@ -443,6 +556,103 @@ impl Vault {
             r.device_id = new_device_id();
             Ok(())
         })
+    }
+
+    /// One round of a cycle for either store. `tag` is the file's ETag or
+    /// checksum; `others` the number of further files with the same name.
+    #[allow(clippy::too_many_arguments)]
+    fn sync_step(
+        &self,
+        p: SyncProvider,
+        download: Result<Download, FfiError>,
+        tag: Option<String>,
+        others: u32,
+        device_name: Option<String>,
+        app_version: String,
+        allowed_deletions: Option<String>,
+    ) -> Result<SyncStep, FfiError> {
+        let now = now_ms();
+        let result = {
+            let sec = section(&self.inner.lock().unwrap().local);
+            require(&sec, p)
+        }
+        .and(download)
+        .and_then(|d| self.decide(d, device_name.as_deref(), &app_version, allowed_deletions.as_deref(), now));
+        let mut refused = None;
+        let step = self.update(|r| {
+            let mut sec = section(&r.local);
+            let step = match &result {
+                Err(e) => {
+                    record(&mut sec, now, Err(e));
+                    None
+                }
+                Ok(Decision::Refetch) => Some(SyncStep::Refetch),
+                Ok(Decision::Unchanged) => {
+                    record(&mut sec, now, Ok("unchanged"));
+                    Some(SyncStep::Done { result: PullResult::Unchanged })
+                }
+                Ok(Decision::Opened { merged, remote, step }) => {
+                    let before = r.state.vector.clone();
+                    if let Some(m) = merged {
+                        // Into the current replica: edits made meanwhile stay.
+                        r.state = merge_states(&r.state, m).map_err(vault_err)?;
+                    }
+                    match remote {
+                        Some((vector, version)) => {
+                            sec.insert("remote".into(), json!({"etag": tag, "vector": vector, "version": version}));
+                        }
+                        None => forget_remote(&mut sec),
+                    }
+                    let uploaded = sec.get("uploaded").and_then(Value::as_bool).unwrap_or(false);
+                    let done = |sec: &mut Map<String, Value>, kind: &str, result: PullResult| {
+                        sec.remove("uploaded");
+                        record(sec, now, Ok(kind));
+                        SyncStep::Done { result }
+                    };
+                    Some(match step {
+                        Step::NoFile => done(&mut sec, "noFile", PullResult::NoFile),
+                        Step::OldFormat => done(&mut sec, "oldFormat", PullResult::OldFormat),
+                        Step::InSync if uploaded => done(&mut sec, "uploaded", PullResult::Uploaded),
+                        Step::InSync => {
+                            let changed = r.state.vector != before;
+                            done(&mut sec, "merged", PullResult::Merged { changed })
+                        }
+                        Step::ConfirmDeletions { deletions, token } => {
+                            record(&mut sec, now, Ok("confirm"));
+                            SyncStep::ConfirmDeletions { items: deletions.iter().map(record_of).collect(), token: token.clone() }
+                        }
+                        Step::Upload { .. } if others > 0 => {
+                            // The merge is kept, but writing could land in
+                            // a copy the desktop never reads.
+                            let e = sync_err(
+                                "duplicate",
+                                format!("{} files named netcatty-vault.json are in this Drive; not writing", others + 1),
+                            );
+                            record(&mut sec, now, Err(&e));
+                            sec.remove("uploaded");
+                            refused = Some(e);
+                            SyncStep::Refetch
+                        }
+                        Step::Upload { bytes, .. } => match p {
+                            SyncProvider::GoogleDrive => SyncStep::Put { body: bytes.clone() },
+                            SyncProvider::S3 => {
+                                let c = config(&sec).ok_or_else(|| sync_err("config", "S3 is not set up"))?;
+                                let if_match = if sec.get("ifMatch").and_then(Value::as_bool) == Some(false) { None } else { tag.clone() };
+                                let req = s3::upload_request(&c, now / 1000, bytes, if_match.as_deref()).map_err(from_s3)?;
+                                SyncStep::Upload { request: http(req), body: bytes.clone(), conditional: if_match.is_some() }
+                            }
+                        },
+                    })
+                }
+            };
+            r.local.insert(LOCAL_KEY.into(), Value::Object(sec));
+            Ok(step)
+        })?;
+        result?;
+        if let Some(e) = refused {
+            return Err(e);
+        }
+        Ok(step.expect("a step for every successful decision"))
     }
 }
 
@@ -463,14 +673,12 @@ impl Vault {
     /// The decision, without holding the replica lock during key derivation.
     fn decide(
         &self,
-        status: u16,
-        body: Vec<u8>,
+        download: Download,
         device_name: Option<&str>,
         app_version: &str,
         allowed: Option<&str>,
         now: i64,
     ) -> Result<Decision, FfiError> {
-        let download = s3::classify_download(status, body).map_err(from_s3)?;
         let (expected, device, password, sec) = {
             let r = self.inner.lock().unwrap();
             let sec = section(&r.local);
@@ -522,6 +730,14 @@ fn forget_remote(sec: &mut Map<String, Value>) {
     sec.remove("remote");
     sec.remove("etag");
     sec.remove("uploaded");
+}
+
+/// Drive's JSON error message, or the status.
+fn drive_message(status: u16, body: &[u8]) -> String {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|v| v.pointer("/error/message").and_then(Value::as_str).map(String::from))
+        .unwrap_or_else(|| format!("HTTP {status}"))
 }
 
 fn record_of(d: &Deletion) -> DeletionRecord {
@@ -732,6 +948,87 @@ mod tests {
         assert_ne!(v.inner.lock().unwrap().device_id, old_device);
         assert_eq!(v.hosts().iter().map(|h| h.label.as_str()).collect::<Vec<_>>(), vec!["New lineage"]);
         assert!(matches!(step(&v, 200, foreign, None).unwrap(), SyncStep::Done { result: PullResult::Merged { changed: false } }));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    fn drive(v: &Vault, d: DriveDownload) -> Result<SyncStep, FfiError> {
+        v.drive_sync_step(d, Some("Phone".into()), "Yutty test".into(), None)
+    }
+
+    fn file(bytes: &[u8], sum: &str, others: u32) -> DriveDownload {
+        DriveDownload::File { bytes: bytes.to_vec(), checksum: Some(sum.into()), others }
+    }
+
+    #[test]
+    fn drive_settings_switch_stores_and_round_trip() {
+        let dir = tempdir();
+        let v = open(&dir);
+        assert!(v.save_drive_settings("  ".into(), PasswordChange::Keep).is_err());
+        v.save_s3_settings(input(PasswordChange::Set { value: "master".into() })).unwrap();
+        assert_eq!(v.sync_status().provider, Some(SyncProvider::S3));
+        // A Drive step while S3 is the store is refused.
+        assert!(matches!(drive(&v, DriveDownload::Missing), Err(FfiError::Sync { reason, .. }) if reason == "config"));
+
+        // Switching keeps the master password, drops S3's settings.
+        v.save_drive_settings("me@example.com".into(), PasswordChange::Keep).unwrap();
+        let st = v.sync_status();
+        assert_eq!((st.provider, st.configured), (Some(SyncProvider::GoogleDrive), true));
+        assert!(v.s3_settings().is_none());
+        assert!(v.s3_download_request(false).is_err());
+        let d = v.drive_settings().unwrap();
+        assert_eq!((d.account.as_str(), d.has_master_password), ("me@example.com", true));
+        v.set_sync_upload(true).unwrap();
+
+        // Never creates the file.
+        assert!(matches!(drive(&v, DriveDownload::Missing).unwrap(), SyncStep::Done { result: PullResult::NoFile }));
+        assert_eq!(v.drive_known_checksum(), None);
+
+        let desk = apply_batch(&State::default(), "desk", 1, &[host("d1", "Desk")]).unwrap();
+        let mut store = desk_file(&desk, 0);
+        assert!(matches!(drive(&v, file(&store, "m1", 0)).unwrap(), SyncStep::Done { result: PullResult::Merged { changed: true } }));
+        assert_eq!(v.drive_known_checksum().as_deref(), Some("m1"));
+        assert!(matches!(drive(&v, DriveDownload::Unchanged).unwrap(), SyncStep::Done { result: PullResult::Unchanged }));
+
+        // An edit: unchanged metadata is not enough, the content is needed.
+        v.delete_host("d1".into()).unwrap();
+        assert!(matches!(drive(&v, DriveDownload::Unchanged).unwrap(), SyncStep::Refetch));
+        let SyncStep::Put { body } = drive(&v, file(&store, "m1", 0)).unwrap() else { panic!() };
+        assert!(matches!(v.drive_upload_result(401, br#"{"error":{"message":"expired"}}"#.to_vec()),
+            Err(FfiError::Sync { reason, detail }) if reason == "credentials" && detail == "expired"));
+        assert_eq!(v.drive_upload_result(200, vec![]).unwrap(), UploadOutcome::Stored);
+        store = body;
+        // Verification reads the content again.
+        assert!(matches!(drive(&v, DriveDownload::Unchanged).unwrap(), SyncStep::Refetch));
+        assert!(matches!(drive(&v, file(&store, "m2", 0)).unwrap(), SyncStep::Done { result: PullResult::Uploaded }));
+        assert_eq!(v.sync_status().pending_changes, Some(false));
+        let Remote::V2 { state, .. } = open_remote(Some(&store), "master").unwrap() else { panic!() };
+        assert!(yutty_vault::crdt::materialize_payload(&state, 0).unwrap()["hosts"].as_array().unwrap().is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn drive_duplicates_merge_but_never_write() {
+        let dir = tempdir();
+        let v = open(&dir);
+        v.save_drive_settings("me@example.com".into(), PasswordChange::Set { value: "master".into() }).unwrap();
+        v.set_sync_upload(true).unwrap();
+        let desk = apply_batch(&State::default(), "desk", 1, &[host("d1", "Desk")]).unwrap();
+        let store = desk_file(&desk, 0);
+        // Nothing to write: a duplicate does not matter.
+        assert!(matches!(drive(&v, file(&store, "m1", 1)).unwrap(), SyncStep::Done { .. }));
+        v.delete_host("d1".into()).unwrap();
+        let desk2 = apply_batch(&desk, "desk", 2, &[host("d2", "Desk 2")]).unwrap();
+        let err = drive(&v, file(&desk_file(&desk2, 1), "m2", 1)).unwrap_err();
+        assert!(matches!(&err, FfiError::Sync { reason, .. } if reason == "duplicate"), "{err:?}");
+        // The desktop's new host was still merged in.
+        assert_eq!(v.hosts().iter().map(|h| h.label.as_str()).collect::<Vec<_>>(), vec!["Desk 2"]);
+        assert_eq!(v.sync_status().last_error_reason.as_deref(), Some("duplicate"));
+
+        // Adopting the remote works the same as for S3.
+        let other = apply_batch(&State::default(), "desk", 1, &[host("x", "New lineage")]).unwrap();
+        v.drive_adopt_remote(desk_file(&other, 0), Some("m9".into())).unwrap();
+        assert_eq!(v.drive_known_checksum().as_deref(), Some("m9"));
+        assert_eq!(v.hosts().len(), 1);
         std::fs::remove_dir_all(dir).ok();
     }
 }

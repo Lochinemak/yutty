@@ -15,6 +15,7 @@ import xyz.n631023.yutty.data.HostRepository
 import xyz.n631023.yutty.data.Keychain
 import xyz.n631023.yutty.data.SyncRepository
 import xyz.n631023.yutty.data.VaultRepository
+import xyz.n631023.yutty.data.drive.DriveAuth
 import xyz.n631023.yutty.data.VaultKey
 import xyz.n631023.yutty.session.SessionRegistry
 
@@ -27,6 +28,7 @@ class AppGraph(context: Context, scope: CoroutineScope) {
     val vault = CompletableDeferred<Vault>()
 
     val settings = AppSettings(context, scope)
+    val driveAuth = DriveAuth(context.applicationContext)
     private val repository = VaultRepository(vault, scope)
     val hosts: HostRepository = repository
     val keychain: Keychain = repository
@@ -38,6 +40,7 @@ class AppGraph(context: Context, scope: CoroutineScope) {
         backups = File(context.applicationContext.filesDir, "sync-backups"),
         deviceName = deviceName(context),
         appVersion = "Yutty ${BuildConfig.VERSION_NAME}",
+        driveAuth = driveAuth,
     )
     val sessions = SessionRegistry(context, core, vault, { settings.terminal.value }, scope)
 

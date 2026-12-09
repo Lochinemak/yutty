@@ -1,6 +1,12 @@
 package xyz.n631023.yutty.ui.sync
 
+import android.app.Activity
+import android.app.PendingIntent
+import android.content.Intent
 import android.text.format.DateUtils
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.layout.Arrangement
@@ -31,6 +37,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
@@ -64,6 +73,8 @@ import xyz.n631023.yutty.AppGraph
 import xyz.n631023.yutty.R
 import xyz.n631023.yutty.core.FfiException
 import xyz.n631023.yutty.core.PullResult
+import xyz.n631023.yutty.core.SyncProvider
+import xyz.n631023.yutty.data.drive.DriveAuth
 import xyz.n631023.yutty.data.S3Draft
 import xyz.n631023.yutty.data.SyncOutcome
 import xyz.n631023.yutty.data.SyncState
@@ -92,6 +103,8 @@ fun messageFor(reason: String?, detail: String?): SyncMessage.Res = when (reason
     "selfcheck" -> SyncMessage.Res(R.string.sync_error_selfcheck, detail)
     "noFile" -> SyncMessage.Res(R.string.sync_error_gone)
     "busy" -> SyncMessage.Res(R.string.sync_error_busy)
+    "signIn" -> SyncMessage.Res(R.string.sync_error_sign_in)
+    "duplicate" -> SyncMessage.Res(R.string.sync_error_duplicate, detail)
     else -> SyncMessage.Res(R.string.sync_error_invalid, detail)
 }
 
@@ -111,6 +124,22 @@ class SyncViewModel(private val graph: AppGraph) : ViewModel() {
     val state = graph.sync.state
     private val _draft = MutableStateFlow<S3Draft?>(null)
     val draft = _draft.asStateFlow()
+
+    /** The store the form shows; the saved one until the user picks another. */
+    private val _store = MutableStateFlow(graph.sync.state.value.provider ?: SyncProvider.S3)
+    val store = _store.asStateFlow()
+
+    /** Drive's master password field: `null` keeps the saved one. */
+    var driveMasterPassword by mutableStateOf<String?>(null)
+        private set
+    var driveHasPassword by mutableStateOf(false)
+        private set
+
+    /** Google needs the user: the screen launches these. */
+    private val _authIntents = MutableSharedFlow<PendingIntent>(extraBufferCapacity = 1)
+    val authIntents = _authIntents.asSharedFlow()
+    var signingIn by mutableStateOf(false)
+        private set
     /** Bumps on every save so the secret fields start empty again. */
     var generation by mutableStateOf(0)
         private set
@@ -118,7 +147,62 @@ class SyncViewModel(private val graph: AppGraph) : ViewModel() {
     val messages = _messages.asSharedFlow()
 
     init {
-        viewModelScope.launch { _draft.value = graph.sync.draft() }
+        viewModelScope.launch {
+            _draft.value = graph.sync.draft()
+            driveHasPassword = graph.sync.driveHasPassword()
+            graph.sync.state.value.provider?.let { _store.value = it }
+        }
+    }
+
+    fun pickStore(p: SyncProvider) {
+        _store.value = p
+    }
+
+    fun editDrivePassword(f: (String?) -> String?) {
+        driveMasterPassword = f(driveMasterPassword)
+    }
+
+    /** Signs in (asking Google for a token, maybe through its UI), saves, syncs. */
+    fun connectDrive(pickAccount: Boolean) = viewModelScope.launch {
+        signingIn = true
+        val account = if (pickAccount) null else graph.sync.state.value.driveAccount
+        try {
+            finishDrive(graph.driveAuth.token(account))
+        } catch (e: DriveAuth.NeedsUser) {
+            _authIntents.tryEmit(e.intent)
+        } catch (e: Exception) {
+            signingIn = false
+            _messages.tryEmit(SyncMessage.Res(R.string.sync_drive_unavailable, e.message ?: e.javaClass.simpleName))
+        }
+    }
+
+    /** Google's UI came back. `data == null`: the user backed out. */
+    fun onAuthResult(data: Intent?) = viewModelScope.launch {
+        if (data == null) {
+            signingIn = false
+            return@launch
+        }
+        try {
+            finishDrive(graph.driveAuth.tokenFrom(data))
+        } catch (e: Exception) {
+            signingIn = false
+            _messages.tryEmit(SyncMessage.Res(R.string.sync_drive_unavailable, e.message ?: e.javaClass.simpleName))
+        }
+    }
+
+    private suspend fun finishDrive(token: String) {
+        try {
+            graph.sync.saveDrive(token, driveMasterPassword)
+            driveMasterPassword = null
+            driveHasPassword = graph.sync.driveHasPassword()
+            generation++
+        } catch (e: Exception) {
+            _messages.tryEmit(e.syncMessage())
+            return
+        } finally {
+            signingIn = false
+        }
+        run(force = true)
     }
 
     fun edit(transform: (S3Draft) -> S3Draft) {
@@ -165,7 +249,14 @@ class SyncViewModel(private val graph: AppGraph) : ViewModel() {
 fun SyncScreen(graph: AppGraph, onBack: () -> Unit, vm: SyncViewModel = viewModel { SyncViewModel(graph) }) {
     val state by vm.state.collectAsStateWithLifecycle()
     val draft by vm.draft.collectAsStateWithLifecycle()
+    val store by vm.store.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
+    val authLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { r ->
+        vm.onAuthResult(r.data.takeIf { r.resultCode == Activity.RESULT_OK })
+    }
+    LaunchedEffect(vm) {
+        vm.authIntents.collect { authLauncher.launch(IntentSenderRequest.Builder(it).build()) }
+    }
     val resources = LocalResources.current
     var confirmRemove by rememberSaveable { mutableStateOf(false) }
     var confirmUpload by rememberSaveable { mutableStateOf(false) }
@@ -224,39 +315,82 @@ fun SyncScreen(graph: AppGraph, onBack: () -> Unit, vm: SyncViewModel = viewMode
                 }
             }
 
-            Field(R.string.sync_endpoint, d.endpoint, placeholder = R.string.sync_endpoint_hint, keyboard = KeyboardType.Uri,
-                supporting = if (d.endpoint.trim().startsWith("http://", ignoreCase = true)) R.string.sync_endpoint_cleartext else null,
-            ) { v -> vm.edit { it.copy(endpoint = v) } }
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Field(R.string.sync_region, d.region, Modifier.weight(1f), placeholder = null) { v -> vm.edit { it.copy(region = v) } }
-                Field(R.string.sync_bucket, d.bucket, Modifier.weight(1f)) { v -> vm.edit { it.copy(bucket = v) } }
-            }
-            Field(R.string.sync_prefix, d.prefix) { v -> vm.edit { it.copy(prefix = v) } }
-            Field(R.string.sync_access_key, d.accessKeyId, keyboard = KeyboardType.Ascii) { v -> vm.edit { it.copy(accessKeyId = v) } }
-            key(vm.generation) {
-                SecretField(R.string.sync_secret, d.newSecret, d.hasSecret) { f -> vm.edit { it.copy(newSecret = f(it.newSecret)) } }
-                SecretField(R.string.sync_session_token, d.newSessionToken, d.hasSessionToken) { f ->
-                    vm.edit { it.copy(newSessionToken = f(it.newSessionToken)) }
+            Text(stringResource(R.string.sync_store), style = MaterialTheme.typography.labelLarge)
+            val stores = listOf(SyncProvider.S3 to R.string.sync_store_s3, SyncProvider.GOOGLE_DRIVE to R.string.sync_store_drive)
+            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                stores.forEachIndexed { i, (p, label) ->
+                    SegmentedButton(
+                        selected = store == p,
+                        onClick = { vm.pickStore(p) },
+                        shape = SegmentedButtonDefaults.itemShape(i, stores.size),
+                        enabled = !state.running,
+                        icon = {},
+                    ) { Text(stringResource(label)) }
                 }
             }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(stringResource(R.string.sync_path_style), style = MaterialTheme.typography.bodyLarge)
-                    Text(
-                        stringResource(R.string.sync_path_style_hint),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+            if (store == SyncProvider.S3) {
+                Field(R.string.sync_endpoint, d.endpoint, placeholder = R.string.sync_endpoint_hint, keyboard = KeyboardType.Uri,
+                    supporting = if (d.endpoint.trim().startsWith("http://", ignoreCase = true)) R.string.sync_endpoint_cleartext else null,
+                ) { v -> vm.edit { it.copy(endpoint = v) } }
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Field(R.string.sync_region, d.region, Modifier.weight(1f), placeholder = null) { v -> vm.edit { it.copy(region = v) } }
+                    Field(R.string.sync_bucket, d.bucket, Modifier.weight(1f)) { v -> vm.edit { it.copy(bucket = v) } }
                 }
-                Switch(checked = d.pathStyle, onCheckedChange = { v -> vm.edit { it.copy(pathStyle = v) } })
-            }
-            key(vm.generation) {
-                SecretField(R.string.sync_master_password, d.newMasterPassword, d.hasMasterPassword) { f ->
-                    vm.edit { it.copy(newMasterPassword = f(it.newMasterPassword)) }
+                Field(R.string.sync_prefix, d.prefix) { v -> vm.edit { it.copy(prefix = v) } }
+                Field(R.string.sync_access_key, d.accessKeyId, keyboard = KeyboardType.Ascii) { v -> vm.edit { it.copy(accessKeyId = v) } }
+                key(vm.generation) {
+                    SecretField(R.string.sync_secret, d.newSecret, d.hasSecret) { f -> vm.edit { it.copy(newSecret = f(it.newSecret)) } }
+                    SecretField(R.string.sync_session_token, d.newSessionToken, d.hasSessionToken) { f ->
+                        vm.edit { it.copy(newSessionToken = f(it.newSessionToken)) }
+                    }
                 }
-            }
-            Button(onClick = vm::saveAndSync, enabled = !state.running, modifier = Modifier.fillMaxWidth()) {
-                Text(stringResource(R.string.sync_save_and_sync))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(stringResource(R.string.sync_path_style), style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            stringResource(R.string.sync_path_style_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(checked = d.pathStyle, onCheckedChange = { v -> vm.edit { it.copy(pathStyle = v) } })
+                }
+                key(vm.generation) {
+                    SecretField(R.string.sync_master_password, d.newMasterPassword, d.hasMasterPassword) { f ->
+                        vm.edit { it.copy(newMasterPassword = f(it.newMasterPassword)) }
+                    }
+                }
+                Button(onClick = vm::saveAndSync, enabled = !state.running, modifier = Modifier.fillMaxWidth()) {
+                    Text(stringResource(R.string.sync_save_and_sync))
+                }
+            } else {
+                Text(
+                    stringResource(R.string.sync_drive_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                val account = state.driveAccount.takeIf { state.provider == SyncProvider.GOOGLE_DRIVE }
+                if (account != null) {
+                    Text(stringResource(R.string.sync_drive_account, account), style = MaterialTheme.typography.bodyLarge)
+                }
+                key(vm.generation) {
+                    // Switching stores keeps the saved master password.
+                    SecretField(R.string.sync_master_password, vm.driveMasterPassword, vm.driveHasPassword || d.hasMasterPassword) { f ->
+                        vm.editDrivePassword(f)
+                    }
+                }
+                Button(
+                    onClick = { vm.connectDrive(pickAccount = false) },
+                    enabled = !state.running && !vm.signingIn,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(stringResource(if (account == null) R.string.sync_drive_connect else R.string.sync_save_and_sync))
+                }
+                if (account != null) {
+                    TextButton(onClick = { vm.connectDrive(pickAccount = true) }, enabled = !state.running && !vm.signingIn) {
+                        Text(stringResource(R.string.sync_drive_switch))
+                    }
+                }
             }
             if (state.configured) {
                 TextButton(onClick = { confirmRemove = true }) {

@@ -23,6 +23,10 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import xyz.n631023.yutty.core.DeletionRecord
+import xyz.n631023.yutty.core.DriveDownload
+import xyz.n631023.yutty.core.SyncProvider
+import xyz.n631023.yutty.data.drive.DriveApi
+import xyz.n631023.yutty.data.drive.DriveAuth
 import xyz.n631023.yutty.core.FfiException
 import xyz.n631023.yutty.core.HttpRequest
 import xyz.n631023.yutty.core.PasswordChange
@@ -36,6 +40,9 @@ import xyz.n631023.yutty.core.Vault
 @Immutable
 data class SyncState(
     val configured: Boolean = false,
+    val provider: SyncProvider? = null,
+    /** The Google account, when the store is Drive. */
+    val driveAccount: String? = null,
     val running: Boolean = false,
     /** Write-back: this device's changes are uploaded. */
     val uploadEnabled: Boolean = false,
@@ -46,7 +53,8 @@ data class SyncState(
     val lastResult: String? = null,
     /**
      * For errors: `config`, `credentials`, `network`, `password`, `invalid`,
-     * `lineage`, `rollback`, `selfcheck`, `noFile`, `busy`.
+     * `lineage`, `rollback`, `selfcheck`, `noFile`, `busy`, `duplicate`,
+     * `signIn` (Google needs the user).
      */
     val errorReason: String? = null,
     val errorDetail: String? = null,
@@ -75,11 +83,13 @@ data class S3Draft(
 )
 
 /**
- * Sync with S3: pull, and with write-back on, upload this device's changes.
- * Rust builds and signs every request and judges every response; this class
- * only moves bytes, so the secret key and the master password never reach
- * the JVM after they are saved. The loop follows docs/protocol/sync-cycle.md
- * §3: download, merge, upload where needed, then download again to verify.
+ * Sync with S3 or Google Drive: pull, and with write-back on, upload this
+ * device's changes. Rust judges every response and decides every step; for
+ * S3 it also builds and signs the requests, so the secret key never reaches
+ * the JVM after it is saved. For Drive this class sends the requests with a
+ * token from Play services. The master password stays in Rust either way.
+ * The loop follows docs/protocol/sync-cycle.md §3: download, merge, upload
+ * where needed, then download again to verify.
  */
 class SyncRepository(
     private val vault: CompletableDeferred<Vault>,
@@ -88,6 +98,8 @@ class SyncRepository(
     private val backups: File,
     private val deviceName: String?,
     private val appVersion: String,
+    private val driveAuth: DriveAuth,
+    private val drive: DriveApi = DriveApi(),
 ) {
     private val _state = MutableStateFlow(SyncState())
     val state: StateFlow<SyncState> = _state.asStateFlow()
@@ -116,6 +128,8 @@ class SyncRepository(
         val s = v.syncStatus()
         _state.value = SyncState(
             configured = s.configured,
+            provider = s.provider,
+            driveAccount = if (s.provider == SyncProvider.GOOGLE_DRIVE) v.driveSettings()?.account else null,
             running = running,
             uploadEnabled = s.uploadEnabled,
             pendingChanges = s.pendingChanges,
@@ -147,6 +161,23 @@ class SyncRepository(
             ),
         )
         publish(v)
+    }
+
+    /** Whether a master password is saved for Drive (the form shows "saved"). */
+    suspend fun driveHasPassword(): Boolean = withContext(Dispatchers.IO) {
+        vault.await().driveSettings()?.hasMasterPassword == true
+    }
+
+    /**
+     * Switches sync to Drive under the account [token] belongs to, which
+     * Google just issued, and returns that account.
+     */
+    suspend fun saveDrive(token: String, masterPassword: String?): String = withContext(Dispatchers.IO) {
+        val account = drive.email(token) ?: throw FfiException.Sync("credentials", "Google did not say which account this is")
+        val v = vault.await()
+        v.saveDriveSettings(account, change(masterPassword))
+        publish(v)
+        account
     }
 
     suspend fun clear() = withContext(Dispatchers.IO) {
@@ -193,6 +224,10 @@ class SyncRepository(
                 if (outcome is SyncOutcome.NeedsConfirmation) confirmation = outcome.confirmation
                 outcome
             }
+        } catch (e: DriveApi.Refused) {
+            val msg = e.message.orEmpty()
+            failure = "credentials" to msg
+            throw FfiException.Sync("credentials", msg)
         } catch (e: IOException) {
             Log.w(TAG, "sync request failed: ${e.javaClass.simpleName}")
             val msg = e.message ?: e.javaClass.simpleName
@@ -201,6 +236,13 @@ class SyncRepository(
         } catch (e: NotConverged) {
             failure = "busy" to "another device kept writing"
             throw FfiException.Sync("busy", "another device kept writing")
+        } catch (e: DriveAuth.NeedsUser) {
+            failure = "signIn" to "Google needs you to sign in again"
+            throw FfiException.Sync("signIn", "Google needs you to sign in again")
+        } catch (e: SecurityException) {
+            val msg = e.message.orEmpty()
+            failure = "credentials" to msg
+            throw FfiException.Sync("credentials", msg)
         } finally {
             failure?.let { (reason, detail) -> runCatching { v.recordSyncFailure(reason, detail) } }
             // Whatever merged is shown, even when a later round failed.
@@ -209,7 +251,13 @@ class SyncRepository(
         }
     }
 
-    private suspend fun cycle(v: Vault, forceFirst: Boolean, allowedDeletions: String?): SyncOutcome {
+    private suspend fun cycle(v: Vault, forceFirst: Boolean, allowedDeletions: String?): SyncOutcome =
+        when (v.syncStatus().provider) {
+            SyncProvider.GOOGLE_DRIVE -> driveCycle(v, forceFirst, allowedDeletions)
+            else -> s3Cycle(v, forceFirst, allowedDeletions)
+        }
+
+    private suspend fun s3Cycle(v: Vault, forceFirst: Boolean, allowedDeletions: String?): SyncOutcome {
         var force = forceFirst
         var uploads = 0
         repeat(MAX_ROUNDS) {
@@ -233,9 +281,72 @@ class SyncRepository(
                     // Stored: read it back to verify. Retry: read what won.
                     force = true
                 }
+                is SyncStep.Put -> error("a Drive step in an S3 cycle")
             }
         }
         throw NotConverged()
+    }
+
+    /** A file read from Drive, with what to pass to the vault. */
+    private class DriveRead(val download: DriveDownload, val id: String?, val bytes: ByteArray?)
+
+    private suspend fun driveCycle(v: Vault, forceFirst: Boolean, allowedDeletions: String?): SyncOutcome {
+        val account = v.driveSettings()?.account ?: throw FfiException.Sync("config", "Google Drive is not set up")
+        val session = DriveSession(account)
+        var force = forceFirst
+        var uploads = 0
+        repeat(MAX_ROUNDS) {
+            val read = session.read(if (force) null else v.driveKnownChecksum())
+            val step = withContext(Dispatchers.Default) {
+                v.driveSyncStep(read.download, deviceName, appVersion, allowedDeletions)
+            }
+            when (step) {
+                is SyncStep.Done -> return SyncOutcome.Done(step.result)
+                is SyncStep.ConfirmDeletions -> return SyncOutcome.NeedsConfirmation(DeletionConfirmation(step.items, step.token))
+                SyncStep.Refetch -> force = true
+                is SyncStep.Put -> {
+                    val id = read.id ?: throw FfiException.Sync("noFile", "the sync file is gone")
+                    read.bytes?.let(::keepBackup)
+                    if (uploads > 0) delay(jitter(uploads))
+                    uploads++
+                    val (status, body) = session.call { token -> drive.update(token, id, step.body) }
+                    v.driveUploadResult(status.toUShort(), body)
+                    // Drive cannot refuse a stale write: read it back to see
+                    // whether ours is what the store now holds.
+                    force = true
+                }
+                is SyncStep.Upload -> error("an S3 step in a Drive cycle")
+            }
+        }
+        throw NotConverged()
+    }
+
+    /** One token for a cycle, renewed once when Drive rejects it. */
+    private inner class DriveSession(private val account: String) {
+        private var token: String? = null
+
+        suspend fun <T> call(block: (String) -> T): T {
+            val t = token ?: driveAuth.token(account).also { token = it }
+            return try {
+                block(t)
+            } catch (e: DriveApi.Unauthorized) {
+                driveAuth.forget(t)
+                val fresh = driveAuth.token(account).also { token = it }
+                try {
+                    block(fresh)
+                } catch (e2: DriveApi.Unauthorized) {
+                    throw FfiException.Sync("credentials", "Google rejected the token")
+                }
+            }
+        }
+
+        /** `known`: skip the download when the checksum still matches. */
+        suspend fun read(known: String?): DriveRead {
+            val found = call { drive.find(it) } ?: return DriveRead(DriveDownload.Missing, null, null)
+            if (known != null && found.md5 == known) return DriveRead(DriveDownload.Unchanged, found.id, null)
+            val bytes = call { drive.download(it, found.id) } ?: return DriveRead(DriveDownload.Missing, null, null)
+            return DriveRead(DriveDownload.File(bytes, found.md5, found.others.toUInt()), found.id, bytes)
+        }
     }
 
     /**
@@ -247,8 +358,16 @@ class SyncRepository(
         _state.update { it.copy(running = true) }
         try {
             withContext(Dispatchers.IO) {
-                val (status, body, etag) = send(v.s3DownloadRequest(true))
-                withContext(Dispatchers.Default) { v.s3AdoptRemote(status.toUShort(), body, etag) }
+                if (v.syncStatus().provider == SyncProvider.GOOGLE_DRIVE) {
+                    val account = v.driveSettings()?.account ?: throw FfiException.Sync("config", "Google Drive is not set up")
+                    val read = DriveSession(account).read(null)
+                    val file = read.download as? DriveDownload.File
+                        ?: throw FfiException.Sync("noFile", "there is no vault in this Drive to use")
+                    withContext(Dispatchers.Default) { v.driveAdoptRemote(file.bytes, file.checksum) }
+                } else {
+                    val (status, body, etag) = send(v.s3DownloadRequest(true))
+                    withContext(Dispatchers.Default) { v.s3AdoptRemote(status.toUShort(), body, etag) }
+                }
             }
         } finally {
             data.reload()

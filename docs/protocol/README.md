@@ -49,6 +49,7 @@ desktop's v1 "smart merge" for non-convergent devices.
 | [sync-cycle.md](sync-cycle.md) | The desktop's round trip as a contract for a foreign client; keys outside the CRDT; no-upload rule; verification; lineage/rollback hazards; per-provider independence; `meta` usage. |
 | [resolve.md](resolve.md) | From a saved host to the connection to open: group defaults, identities and keys, auth method, placeholders, keepalive, proxies and jump hosts. |
 | [forwarding.md](forwarding.md) | Port-forwarding rules as saved, how Yutty dials proxies and chains jump hosts, and how it runs local, remote and dynamic forwards. |
+| [drive.md](drive.md) | Where the desktop keeps the sync file in Google Drive (`appDataFolder`), and how Yutty authorizes, reads, writes and verifies it. |
 
 Each document ends with an "Edge cases & test ideas" section listing inputs to
 run against the desktop oracle.

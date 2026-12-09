@@ -74,6 +74,8 @@ dependencies {
     implementation(libs.navigation3.ui)
     implementation(libs.androidx.lifecycle.viewmodel.navigation3)
     implementation(libs.kotlinx.serialization.core)
+    implementation(libs.kotlinx.serialization.json)
+    implementation(libs.play.services.auth)
 
     testImplementation(libs.junit)
     baselineProfile(project(":benchmark"))
