@@ -26,3 +26,5 @@ import kotlinx.serialization.Serializable
 @Serializable data class FilesRoute(val sessionId: String) : NavKey
 
 @Serializable data object ForwardingRoute : NavKey
+
+@Serializable data object ConflictsRoute : NavKey

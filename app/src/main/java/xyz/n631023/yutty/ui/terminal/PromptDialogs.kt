@@ -24,6 +24,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import xyz.n631023.yutty.ui.common.hideSecretFromAccessibility
 import xyz.n631023.yutty.R
 import xyz.n631023.yutty.core.SecretKind
 import xyz.n631023.yutty.session.PendingPrompt
@@ -82,7 +83,7 @@ private fun SecretDialog(p: PendingPrompt.Secret) {
                 state = field,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
                 onKeyboardAction = { p.answer.complete(field.text.toString()) },
-                modifier = Modifier.fillMaxWidth().focusRequester(focus),
+                modifier = Modifier.fillMaxWidth().focusRequester(focus).hideSecretFromAccessibility(field),
             )
         },
         confirmButton = {
@@ -113,7 +114,7 @@ private fun InteractiveDialog(p: PendingPrompt.Interactive) {
                         OutlinedSecureTextField(
                             state = answers[i],
                             label = { Text(q.text.trim()) },
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().hideSecretFromAccessibility(answers[i]),
                         )
                     }
                 }

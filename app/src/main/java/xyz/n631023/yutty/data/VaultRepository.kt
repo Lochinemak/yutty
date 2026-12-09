@@ -16,6 +16,8 @@ import kotlinx.coroutines.withContext
 import xyz.n631023.yutty.core.CredentialChoice
 import xyz.n631023.yutty.core.HostInput
 import xyz.n631023.yutty.core.HostRecord
+import xyz.n631023.yutty.core.SnippetRecord
+import xyz.n631023.yutty.core.ConflictRecord
 import xyz.n631023.yutty.core.IdentityInput
 import xyz.n631023.yutty.core.KeyCheck
 import xyz.n631023.yutty.core.KeyImport
@@ -37,6 +39,14 @@ class VaultRepository(private val vault: CompletableDeferred<Vault>, scope: Coro
     override val keys: StateFlow<List<KeySummary>> = keyState.asStateFlow()
     override val identities: StateFlow<List<IdentitySummary>> = identityState.asStateFlow()
     private val ruleState = MutableStateFlow<List<ForwardRule>>(emptyList())
+    private val snippetState = MutableStateFlow<List<SnippetRecord>>(emptyList())
+    private val conflictCount = MutableStateFlow(0)
+
+    /** The desktop's snippets. Read-only on the phone. */
+    val snippets: StateFlow<List<SnippetRecord>> = snippetState.asStateFlow()
+
+    /** How many fields devices wrote different values to; see [conflicts]. */
+    val conflicts: StateFlow<Int> = conflictCount.asStateFlow()
 
     /** The desktop's port-forwarding rules. Read-only on the phone. */
     val forwardingRules: StateFlow<List<ForwardRule>> = ruleState.asStateFlow()
@@ -56,6 +66,8 @@ class VaultRepository(private val vault: CompletableDeferred<Vault>, scope: Coro
     private fun refresh(v: Vault) {
         hostState.value = v.hosts().map { it.toSummary() }
         ruleState.value = v.forwardingRules().map { it.toRule() }
+        snippetState.value = v.snippets()
+        conflictCount.value = runCatching { v.conflicts().size }.getOrDefault(0)
         keyState.value = v.keys().map {
             KeySummary(
                 id = it.id,
@@ -92,6 +104,12 @@ class VaultRepository(private val vault: CompletableDeferred<Vault>, scope: Coro
 
     /** Fires after every local edit (not after sync merges). */
     val localChanges: SharedFlow<Unit> = changes.asSharedFlow()
+
+    /** Fields devices wrote different values to, in the desktop's order. */
+    suspend fun conflictList(): List<ConflictRecord> = withContext(Dispatchers.IO) { vault.await().conflicts() }
+
+    /** Keeps one value of a conflict on every device (once uploaded). */
+    suspend fun resolveConflict(key: String, dot: String) = write { it.resolveConflict(key, dot) }
 
     private suspend fun <T> write(block: (Vault) -> T): T = withContext(Dispatchers.IO) {
         val v = vault.await()
@@ -251,6 +269,7 @@ class VaultRepository(private val vault: CompletableDeferred<Vault>, scope: Coro
             hasKey = hasKey,
             jumpHosts = jumpHosts,
             proxy = proxy,
+            encoding = encoding,
         )
     }
 }

@@ -39,6 +39,8 @@ pub struct HostRecord {
     pub jump_hosts: Vec<String>,
     /// `SOCKS5 host:port`, `HTTP host:port`, `command` or `missing`.
     pub proxy: Option<String>,
+    /// Terminal encoding: `utf-8` or `gb18030` (from the host's charset).
+    pub encoding: String,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -248,6 +250,7 @@ impl Vault {
                 auth_method: h.auth_method,
                 has_password: h.has_password,
                 password_elsewhere: h.password_elsewhere,
+                encoding: h.encoding.to_string(),
             })
             .collect()
     }
@@ -393,7 +396,12 @@ impl Vault {
         Ok(out)
     }
 
-    fn apply(
+    /// Reads the replica's state under the lock.
+    pub(crate) fn with_state<T>(&self, f: impl FnOnce(&yutty_vault::crdt::State) -> T) -> T {
+        f(&self.inner.lock().unwrap().state)
+    }
+
+    pub(crate) fn apply(
         &self,
         f: impl FnOnce(&yutty_vault::crdt::model::State) -> Result<Vec<yutty_vault::crdt::Mutation>, yutty_vault::crdt::model::CrdtError>,
     ) -> Result<(), FfiError> {

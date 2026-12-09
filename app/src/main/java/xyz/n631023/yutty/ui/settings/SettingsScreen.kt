@@ -1,5 +1,6 @@
 package xyz.n631023.yutty.ui.settings
 
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -40,6 +41,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import androidx.fragment.app.FragmentActivity
+import androidx.compose.material3.Switch
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import xyz.n631023.yutty.ui.common.authenticate
+import xyz.n631023.yutty.ui.common.canLock
 import xyz.n631023.yutty.AppGraph
 import xyz.n631023.yutty.BuildConfig
 import xyz.n631023.yutty.R
@@ -104,6 +113,7 @@ fun SettingsScreen(
     ) { padding ->
         LazyColumn(contentPadding = padding, modifier = Modifier.fillMaxSize()) {
             item(key = "sync") { Link(stringResource(R.string.sync_settings_row), onSync) }
+            item(key = "lock") { AppLockSection(graph) }
             item(key = "font") {
                 Section(stringResource(R.string.settings_font)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -239,3 +249,40 @@ fun LicensesScreen(onBack: () -> Unit) {
         }
     }
 }
+
+@Composable
+private fun AppLockSection(graph: AppGraph) {
+    val lock by graph.lock.state.collectAsStateWithLifecycle()
+    val activity = LocalActivity.current as FragmentActivity
+    val title = stringResource(R.string.lock_prompt)
+    var unavailable by remember { mutableStateOf(false) }
+    Section(stringResource(R.string.lock_setting)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                stringResource(if (unavailable) R.string.lock_unavailable else R.string.lock_setting_hint),
+                style = MaterialTheme.typography.bodySmall,
+                color = if (unavailable) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+            )
+            Switch(
+                checked = lock.enabled,
+                onCheckedChange = { on ->
+                    when {
+                        !on -> graph.lock.setEnabled(false)
+                        !canLock(activity) -> unavailable = true
+                        // Turning it on proves the user can get back in.
+                        else -> authenticate(activity, title, graph.lock) { ok -> if (ok) graph.lock.setEnabled(true) }
+                    }
+                },
+            )
+        }
+        AnimatedVisibility(lock.enabled) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(0L to R.string.lock_immediately, 60_000L to R.string.lock_after_1m, 300_000L to R.string.lock_after_5m).forEach { (ms, label) ->
+                    FilterChip(selected = lock.timeoutMs == ms, onClick = { graph.lock.setTimeout(ms) }, label = { Text(stringResource(label)) })
+                }
+            }
+        }
+    }
+}
+

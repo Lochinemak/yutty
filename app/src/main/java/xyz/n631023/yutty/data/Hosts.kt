@@ -24,6 +24,8 @@ data class HostSummary(
     val jumpHosts: List<String> = emptyList(),
     /** `SOCKS5 host:port`, `HTTP host:port`, `command` or `missing`. */
     val proxy: String? = null,
+    /** Terminal encoding from the host's charset: `utf-8` or `gb18030`. */
+    val encoding: String = "utf-8",
 ) {
     val supported: Boolean get() = protocol == "ssh"
     val title: String get() = label.ifBlank { hostname }

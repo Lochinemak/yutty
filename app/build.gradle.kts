@@ -76,6 +76,7 @@ dependencies {
     implementation(libs.kotlinx.serialization.core)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.play.services.auth)
+    implementation(libs.androidx.biometric)
 
     testImplementation(libs.junit)
     baselineProfile(project(":benchmark"))

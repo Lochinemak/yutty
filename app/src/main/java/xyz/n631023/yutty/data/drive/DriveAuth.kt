@@ -8,6 +8,8 @@ import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.AuthorizationResult
 import com.google.android.gms.auth.api.identity.ClearTokenRequest
 import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Scope
 import kotlinx.coroutines.tasks.await
 
@@ -37,9 +39,25 @@ class DriveAuth(private val context: Context) {
         return tokenOf(result)
     }
 
-    /** The token from the activity result of a [NeedsUser] intent. */
-    fun tokenFrom(data: Intent?): String =
-        tokenOf(Identity.getAuthorizationClient(context).getAuthorizationResultFromIntent(data))
+    /**
+     * The token from the activity result of a [NeedsUser] intent. Throws
+     * [Cancelled] when the user backed out, [Failed] with Google's status
+     * otherwise.
+     */
+    fun tokenFrom(data: Intent?): String {
+        val r = try {
+            Identity.getAuthorizationClient(context).getAuthorizationResultFromIntent(data)
+        } catch (e: ApiException) {
+            if (e.statusCode == CommonStatusCodes.CANCELED) throw Cancelled()
+            throw Failed(e.statusCode)
+        }
+        return tokenOf(r)
+    }
+
+    class Cancelled : Exception("cancelled")
+
+    /** Google refused; [code] is a `CommonStatusCodes` value (10 = DEVELOPER_ERROR: client not registered for this signature). */
+    class Failed(val code: Int) : Exception("${CommonStatusCodes.getStatusCodeString(code)} ($code)")
 
     /** Drops a token Drive rejected, so the next [token] is fresh. */
     suspend fun forget(token: String) {

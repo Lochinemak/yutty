@@ -24,11 +24,14 @@
 //!    "accessKeyId":A,"secret":K,"region":R,"amzDate":T} → the Authorization value
 //!   {"op":"hostEdit","snapshot":P,"input":{…},"newId":H,"now":T}
 //!     → the snapshot after Yutty's host editor saves `input`
+//!   {"op":"conflicts","state":S} → [{"key","address","secret","candidates":[…]}]
+//!   {"op":"resolveConflict","state":S,"device":D,"now":T,"key":K,"dot":"dev:n"} → S
 //! Each answer is {"ok":…} or {"error":"…","lineage":bool}.
 
 use std::process::ExitCode;
 
 use serde_json::{Value, json};
+use yutty_vault::conflicts;
 use yutty_vault::crdt::{self, CrdtError, Mutation, State};
 use yutty_vault::envelope::{self, WriteMeta};
 
@@ -178,6 +181,13 @@ fn crdt_op(r: &Value) -> Result<Value, CrdtError> {
             Ok(crdt::state_to_local_json(&next))
         }
         "merge" => Ok(crdt::state_to_local_json(&crdt::merge_states(&state("a")?, &state("b")?)?)),
+        "conflicts" => Ok(Value::Array(conflicts::conflicts(&state("state")?)?.iter().map(conflict_json).collect())),
+        "resolveConflict" => {
+            let text = |k: &str| r.get(k).and_then(Value::as_str).ok_or_else(|| bad(k));
+            let st = state("state")?;
+            let m = conflicts::resolve(&st, text("key")?, text("dot")?)?;
+            Ok(crdt::state_to_local_json(&crdt::apply_batch(&st, text("device")?, int("now")?, &[m])?))
+        }
         "materialize" => Ok(Value::Object(crdt::materialize_payload(&state("state")?, int("syncedAt")?)?)),
         "payload" => {
             let compact = r.get("compact").and_then(Value::as_bool).unwrap_or(true);
@@ -305,6 +315,38 @@ fn crdt_op(r: &Value) -> Result<Value, CrdtError> {
         }
         other => Err(bad(other)),
     }
+}
+
+fn conflict_json(c: &conflicts::Conflict) -> Value {
+    use yutty_vault::crdt::model::Addr;
+    let address = match &c.addr {
+        conflicts::ConflictAddr::SettingStructure(paths) => json!({"kind": "setting-structure", "paths": paths}),
+        conflicts::ConflictAddr::Register(a) => match a {
+            Addr::Presence { collection, entity } => json!({"kind": "entity-presence", "collection": collection, "entityId": entity}),
+            Addr::Position { collection, entity } => json!({"kind": "entity-position", "collection": collection, "entityId": entity}),
+            Addr::Field { collection, entity, field } => {
+                json!({"kind": "entity-field", "collection": collection, "entityId": entity, "field": field})
+            }
+            Addr::Setting(path) => json!({"kind": "setting", "path": path}),
+            Addr::EntryPresence { collection, value } => json!({"kind": "string-entry-presence", "collection": collection, "value": value}),
+            Addr::EntryPosition { collection, value } => json!({"kind": "string-entry-position", "collection": collection, "value": value}),
+        },
+    };
+    let candidates: Vec<Value> = c
+        .candidates
+        .iter()
+        .map(|k| {
+            let mut o = json!({"dot": k.dot, "wallTime": k.wall_ms, "tombstone": k.tombstone, "selected": k.selected});
+            if let Some(v) = &k.value {
+                o["value"] = v.clone();
+            }
+            if let Some(p) = &k.setting_path {
+                o["settingPath"] = json!(p);
+            }
+            o
+        })
+        .collect();
+    json!({"key": c.key, "address": address, "secret": c.secret, "candidates": candidates})
 }
 
 fn resolved_json(c: &yutty_vault::resolve::Resolved) -> Value {

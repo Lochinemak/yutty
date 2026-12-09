@@ -9,3 +9,6 @@ captures/
 rust/target/
 conformance/node_modules/
 conformance/out/
+
+# OAuth client files downloaded from Google Cloud: not needed by the app, never committed
+client_secret_*.json

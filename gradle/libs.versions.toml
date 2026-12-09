@@ -12,6 +12,7 @@ termlib = "0.4.0"
 navigation3 = "1.2.2"
 serialization = "1.13.0"
 playServicesAuth = "22.0.0"
+biometric = "1.4.0"
 metricsPerformance = "1.0.0"
 profileinstaller = "1.4.1"
 junit = "4.13.2"
@@ -40,6 +41,7 @@ navigation3-ui = { module = "androidx.navigation3:navigation3-ui", version.ref =
 androidx-lifecycle-viewmodel-navigation3 = { module = "androidx.lifecycle:lifecycle-viewmodel-navigation3", version.ref = "lifecycle" }
 kotlinx-serialization-core = { module = "org.jetbrains.kotlinx:kotlinx-serialization-core", version.ref = "serialization" }
 kotlinx-serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "serialization" }
+androidx-biometric = { module = "androidx.biometric:biometric", version.ref = "biometric" }
 play-services-auth = { module = "com.google.android.gms:play-services-auth", version.ref = "playServicesAuth" }
 compose-material-icons-core = { module = "androidx.compose.material:material-icons-core" }
 androidx-benchmark-macro-junit4 = { module = "androidx.benchmark:benchmark-macro-junit4", version.ref = "benchmark" }

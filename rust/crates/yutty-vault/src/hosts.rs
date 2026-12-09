@@ -36,6 +36,32 @@ pub struct HostView {
     /// The proxy the connection starts with, for display: `SOCKS5
     /// host:port`, `HTTP host:port`, `command`, or `missing`.
     pub proxy: Option<String>,
+    /// How terminal bytes are decoded: `gb18030` when the host's charset
+    /// (or its group's) names it, else `utf-8`.
+    pub encoding: &'static str,
+}
+
+/// The desktop's reading of a `charset`: GB18030 and its subsets, UTF-8, or
+/// nothing it recognizes (`None`, shown as UTF-8). A locale such as
+/// `zh_CN.GBK@euro` counts by its codeset.
+pub fn terminal_encoding(charset: Option<&str>) -> Option<&'static str> {
+    let raw = crate::json::js_trim(charset?).to_lowercase();
+    if raw.is_empty() {
+        return None;
+    }
+    let codeset = raw.char_indices().filter(|&(_, c)| c == '.').find_map(|(i, _)| {
+        let rest = &raw[i + 1..];
+        rest.split('@').next().filter(|c| !c.is_empty())
+    });
+    let token = |v: &str| v.chars().filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit()).collect::<String>();
+    let tokens: Vec<String> = std::iter::once(raw.as_str()).chain(codeset).map(token).collect();
+    if tokens.iter().any(|t| ["gb18030", "gbk", "gb2312", "cp936", "ms936"].contains(&t.as_str())) {
+        return Some("gb18030");
+    }
+    if tokens.iter().any(|t| t == "utf8" || t == "utf") {
+        return Some("utf-8");
+    }
+    None
 }
 
 fn s(o: &Map<String, Value>, k: &str) -> Option<String> {
@@ -60,6 +86,7 @@ fn view(o: &Map<String, Value>) -> Option<HostView> {
         identity_id: s(o, "identityId").filter(|k| !k.is_empty()),
         jump_hosts: Vec::new(),
         proxy: None,
+        encoding: "utf-8",
         id,
     })
 }
@@ -83,6 +110,7 @@ pub fn host_views(state: &State) -> Vec<HostView> {
                     })
                     .collect();
                 h.proxy = proxy_note(&e);
+                h.encoding = terminal_encoding(e.get("charset").and_then(Value::as_str)).unwrap_or("utf-8");
             }
             h
         })
@@ -412,5 +440,23 @@ mod tests {
         // Missing targets are refused.
         e.credential = Credential::Key("nope".into());
         assert!(host_mutations(&s, &e, "", 4).is_err());
+    }
+
+    #[test]
+    fn charsets_map_to_the_desktops_two_encodings() {
+        for (c, want) in [
+            ("GBK", Some("gb18030")),
+            (" gb-2312 ", Some("gb18030")),
+            ("zh_CN.GB18030", Some("gb18030")),
+            ("zh_CN.cp936@euro", Some("gb18030")),
+            ("x.@y.gbk", Some("gb18030")),
+            ("UTF-8", Some("utf-8")),
+            ("en_US.utf8", Some("utf-8")),
+            ("latin1", None),
+            ("", None),
+        ] {
+            assert_eq!(terminal_encoding(Some(c)), want, "{c}");
+        }
+        assert_eq!(terminal_encoding(None), None);
     }
 }

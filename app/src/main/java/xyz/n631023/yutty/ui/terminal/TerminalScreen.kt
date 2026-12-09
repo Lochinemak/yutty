@@ -36,6 +36,13 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -78,6 +85,8 @@ fun TerminalScreen(graph: AppGraph, initialSessionId: String, onExit: () -> Unit
     val sessions by graph.sessions.sessions.collectAsStateWithLifecycle()
     val prefs by graph.settings.terminal.collectAsStateWithLifecycle()
     val modifiers = remember { StickyModifiers() }
+    val snippets by graph.snippets.collectAsStateWithLifecycle()
+    var showSnippets by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(sessions.isEmpty()) { if (sessions.isEmpty()) onExit() }
     if (sessions.isEmpty()) return
@@ -110,6 +119,11 @@ fun TerminalScreen(graph: AppGraph, initialSessionId: String, onExit: () -> Unit
                 pages = sessions.size,
                 onBack = onExit,
                 onFiles = { onOpenFiles(graph.sessions.openFiles(current.host, terminal = current).id) },
+                onSnippets = { showSnippets = true },
+                onEncoding = { enc ->
+                    current.setEncoding(enc)
+                    graph.settings.rememberEncoding(current.host.id, enc)
+                },
             ) {
                 graph.sessions.close(current.id)
             }
@@ -135,10 +149,29 @@ fun TerminalScreen(graph: AppGraph, initialSessionId: String, onExit: () -> Unit
         }
         AccessoryKeyBar(current.emulator, modifiers, Modifier.navigationBarsPadding())
     }
+    if (showSnippets) {
+        SnippetSheet(
+            snippets,
+            onRun = { s ->
+                showSnippets = false
+                current.runSnippet(s)
+            },
+            onDismiss = { showSnippets = false },
+        )
+    }
 }
 
 @Composable
-private fun TopBar(session: TerminalSession, page: Int, pages: Int, onBack: () -> Unit, onFiles: () -> Unit, onClose: () -> Unit) {
+private fun TopBar(
+    session: TerminalSession,
+    page: Int,
+    pages: Int,
+    onBack: () -> Unit,
+    onFiles: () -> Unit,
+    onSnippets: () -> Unit,
+    onEncoding: (String) -> Unit,
+    onClose: () -> Unit,
+) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
@@ -166,8 +199,36 @@ private fun TopBar(session: TerminalSession, page: Int, pages: Int, onBack: () -
         }
         val state by session.state.collectAsStateWithLifecycle()
         if (state is SessionState.Connected) {
+            IconButton(onClick = onSnippets) {
+                Icon(FileIcons.Snippet, contentDescription = stringResource(R.string.snippets_title), tint = TerminalFg)
+            }
             IconButton(onClick = onFiles) {
                 Icon(FileIcons.Folder, contentDescription = stringResource(R.string.files_title), tint = TerminalFg)
+            }
+        }
+        val encoding by session.encoding.collectAsStateWithLifecycle()
+        var menu by remember { mutableStateOf(false) }
+        Box {
+            IconButton(onClick = { menu = true }) {
+                Icon(Icons.Filled.MoreVert, contentDescription = stringResource(R.string.more), tint = TerminalFg)
+            }
+            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                Text(
+                    stringResource(R.string.terminal_encoding),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                )
+                for ((enc, label) in listOf("utf-8" to "UTF-8", "gb18030" to "GB18030")) {
+                    DropdownMenuItem(
+                        text = { Text(label) },
+                        leadingIcon = { RadioButton(selected = encoding == enc, onClick = null) },
+                        onClick = {
+                            menu = false
+                            onEncoding(enc)
+                        },
+                    )
+                }
             }
         }
         IconButton(onClick = onClose) {

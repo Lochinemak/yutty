@@ -50,8 +50,8 @@ function rng(seed: number) {
 
 const DEVICES = ['dev-a', '\u{FF61}', '\u{1F600}'];
 const IDS = ['h1', 'h2', '__proto__', '10', '0', 'a"b\\c', 'x/y~z', '\u{1F600}', '\u{FF61}', 'é', '\u0001'];
-const FIELDS = ['label', 'port', 'z', '__proto__', '1', 'x/y'];
-const VALUES: Json[] = [1, 'x', null, true, { b: 1, a: [1, 2] }, [3, {}], 1.5, '\u{1F600}', 0, {}];
+const FIELDS = ['label', 'port', 'z', '__proto__', '1', 'x/y', 'password'];
+const VALUES: Json[] = [1, 'x', null, true, { b: 1, a: [1, 2] }, [3, {}], 1.5, '\u{1F600}', 0, {}, [{ apiKey: 'k' }]];
 const POSITIONS: (Json | undefined)[] = [undefined, 0, 1, 2, -0.5, 'a', '10', '9'];
 const PATHS = [['t'], ['t', 'size'], ['t', 'font'], ['u'], ['\u{1F600}', '~x/'], ['__proto__'], ['0']];
 const GROUPS = ['g0', 'g1', '\u{1F600}', '__proto__'];
@@ -204,6 +204,59 @@ test('materialization, payloads and envelopes agree both ways', () => {
     assert.equal(read.error, undefined, read.error);
     assert.equal(canon(read.ok), canon(s), `case ${i}: Yutty hydrated a different state`);
   });
+});
+
+test('conflict lists and resolutions agree with the desktop', () => {
+  const states: Json[] = [];
+  for (const seed of SEEDS) {
+    const { reps } = runOracle(scenario(seed));
+    states.push(stateJson(cs.mergeConvergentSyncStates(cs.mergeConvergentSyncStates(reps[0], reps[1]), reps[2])));
+  }
+  const got = yutty(states.map((s) => ({ op: 'conflicts', state: s })));
+  // Desktop list, in the CLI's shape.
+  const expected = states.map((s) => cs.materializeConvergentSyncState(cs.hydrateConvergentSyncState(JSON.stringify(s))).conflicts);
+  const shape = (c: any) => ({
+    key: cs.convergentConflictAddressKey(c.address),
+    address: c.address,
+    secret: cs.isConvergentConflictSecret(c),
+    candidates: c.candidates.map((k: any) => ({
+      dot: cs.dotKey(k.dot),
+      wallTime: k.hlc.wallTime,
+      tombstone: k.tombstone,
+      selected: k.selected,
+      ...(k.value !== undefined ? { value: k.value } : {}),
+      ...(k.settingPath ? { settingPath: k.settingPath } : {}),
+    })),
+  });
+  let total = 0;
+  let structure = 0;
+  let secret = 0;
+  const resolutions: object[] = [];
+  const resolved: Json[] = [];
+  states.forEach((s, i) => {
+    assert.equal(got[i].error, undefined, got[i].error);
+    const want = expected[i].map(shape);
+    assert.equal(canon(got[i].ok), canon(want), `case ${i}: conflict lists differ`);
+    total += want.length;
+    structure += want.filter((c: any) => c.address.kind === 'setting-structure').length;
+    secret += want.filter((c: any) => c.secret).length;
+    // Keep every candidate of the first conflict, one at a time.
+    const first = expected[i][0];
+    if (!first) return;
+    const state = cs.hydrateConvergentSyncState(JSON.stringify(s));
+    for (const k of first.candidates) {
+      const dot = cs.dotKey(k.dot);
+      resolutions.push({ op: 'resolveConflict', state: s, device: 'dev-a', now: 5000, key: cs.convergentConflictAddressKey(first.address), dot });
+      resolved.push(stateJson(cs.resolveConvergentFieldConflict(state, first, dot, 'dev-a', 5000)));
+    }
+  });
+  const answers = yutty(resolutions);
+  answers.forEach((a, i) => {
+    assert.equal(a.error, undefined, a.error);
+    assert.equal(canon(a.ok), canon(resolved[i]), `resolution ${i}: states differ`);
+  });
+  assert.ok(total > 50 && resolutions.length > 50, `only ${total} conflicts, ${resolutions.length} resolutions`);
+  console.log(`  ${total} conflicts (${structure} setting-structure, ${secret} secret), ${resolutions.length} resolutions`);
 });
 
 test('snapshot diffs and whole-snapshot conversion agree', () => {

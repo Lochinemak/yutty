@@ -311,12 +311,33 @@ impl server::Handler for Conn {
         for &b in data {
             match b {
                 b'\r' | b'\n' => {
-                    let cmd = String::from_utf8_lossy(line).trim().to_string();
-                    line.clear();
+                    let raw = std::mem::take(line);
+                    let cmd = String::from_utf8_lossy(&raw).trim().to_string();
+                    // What each line arrived as, for checking what a
+                    // client typed (dev server only: no real secrets here).
+                    eprintln!("yutty-devserver: line {}", raw.escape_ascii());
                     s.data(ch, b"\r\n".to_vec())?;
                     let out = match cmd.as_str() {
+                        // "中文 日志 GB18030" in GB18030, for clients that decode it.
+                        "gbk" => {
+                            let mut b = vec![0xD6, 0xD0, 0xCE, 0xC4, b' ', 0xC8, 0xD5, 0xD6, 0xBE];
+                            b.extend_from_slice(b" GB18030\r\n");
+                            b.extend_from_slice(PROMPT.as_bytes());
+                            s.data(ch, b)?;
+                            continue;
+                        }
+                        "bracket on" => "\x1b[?2004h".into(),
+                        "bracket off" => "\x1b[?2004l".into(),
+                        _ if !raw.is_ascii() => {
+                            // Unknown non-ASCII input: echoed as received.
+                            let mut b = raw.clone();
+                            b.extend_from_slice(b": command not found\r\n");
+                            b.extend_from_slice(PROMPT.as_bytes());
+                            s.data(ch, b)?;
+                            continue;
+                        }
                         "" => String::new(),
-                        "help" => "commands: help, colors, flood, keys, exit\r\n".into(),
+                        "help" => "commands: help, colors, flood, keys, gbk, bracket on|off, exit\r\n".into(),
                         "colors" => colors(),
                         "flood" => {
                             let handle = s.handle();

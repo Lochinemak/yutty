@@ -30,6 +30,11 @@ import xyz.n631023.yutty.core.SecretKind
 import xyz.n631023.yutty.core.SessionEvent
 import xyz.n631023.yutty.core.SessionOptions
 import xyz.n631023.yutty.core.SftpSession
+import xyz.n631023.yutty.core.SnippetRecord
+import xyz.n631023.yutty.core.snippetLineDelayMs
+import xyz.n631023.yutty.core.snippetWrites
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.withLock
 import xyz.n631023.yutty.core.SshSession
 import xyz.n631023.yutty.core.Vault
 import xyz.n631023.yutty.data.HostSummary
@@ -75,6 +80,7 @@ class TerminalSession(
     private val vault: CompletableDeferred<Vault>,
     private val prefs: TerminalPrefs,
     parent: CoroutineScope,
+    initialEncoding: String = host.encoding,
     private val onEnded: (TerminalSession) -> Unit,
 ) {
     private val scope = CoroutineScope(parent.coroutineContext + SupervisorJob(parent.coroutineContext[Job]) + Dispatchers.Default)
@@ -90,13 +96,21 @@ class TerminalSession(
     @Volatile private var ssh: SshSession? = null
     private val size = MutableStateFlow<Pair<Int, Int>?>(null)
 
+    @Volatile private var codec = TerminalCodec(initialEncoding)
+    private val _encoding = MutableStateFlow(initialEncoding)
+
+    /** `utf-8` or `gb18030`; switchable while connected. */
+    val encoding: StateFlow<String> = _encoding.asStateFlow()
+    private val paste = BracketedPasteTracker()
+    private val snippetLock = kotlinx.coroutines.sync.Mutex()
+
     val emulator: TerminalEmulator = TerminalEmulatorFactory.create(
         looper = Looper.getMainLooper(),
         initialRows = 24,
         initialCols = 80,
         defaultForeground = Color(0xFFE6E6E6),
         defaultBackground = Color(0xFF0E0F12),
-        onKeyboardInput = { bytes -> ssh?.write(bytes) },
+        onKeyboardInput = { bytes -> ssh?.write(codec.encodeInput(bytes)) },
         onResize = { d -> size.value = d.columns to d.rows },
     )
 
@@ -121,7 +135,9 @@ class TerminalSession(
             rows = rows.toUInt(),
             keepaliveSecs = prefs.keepaliveSecs.toUInt(),
             keepaliveMax = prefs.keepaliveMax.toUInt(),
-            env = listOf(EnvVar("LANG", "en_US.UTF-8")),
+            // A GB18030 host keeps its own locale: asking for UTF-8 would
+            // make programs print what the terminal then misreads.
+            env = if (codec.encoding == TerminalCodec.UTF8) listOf(EnvVar("LANG", "en_US.UTF-8")) else emptyList(),
         )
         val session = try {
             core.await().connectHost(vault.await(), host.id, options, prompts)
@@ -136,7 +152,10 @@ class TerminalSession(
         var exit: UInt? = null
         while (true) {
             when (val ev = session.read()) {
-                is SessionEvent.Data -> emulator.writeInput(ev.bytes)
+                is SessionEvent.Data -> {
+                    paste.feed(ev.bytes)
+                    emulator.writeInput(codec.decodeOutput(ev.bytes))
+                }
                 is SessionEvent.Exit -> exit = ev.code
                 SessionEvent.Closed -> break
             }
@@ -149,6 +168,31 @@ class TerminalSession(
         _state.value = SessionState.Ended(reason, detail)
         Log.i(TAG, "session $id ended: $reason")
         onEnded(this)
+    }
+
+    /** Decodes from now on with [encoding] (`utf-8` or `gb18030`). */
+    fun setEncoding(encoding: String) {
+        if (encoding == codec.encoding) return
+        codec = TerminalCodec(encoding)
+        _encoding.value = encoding
+    }
+
+    /**
+     * Types a snippet as the desktop does: one paste (bracketed when the
+     * host asked for it), or line by line with a pause. Snippets queue
+     * behind each other instead of interleaving.
+     */
+    fun runSnippet(snippet: SnippetRecord) {
+        if (snippet.script) return
+        scope.launch {
+            snippetLock.withLock {
+                val writes = snippetWrites(snippet, paste.on)
+                writes.forEachIndexed { i, w ->
+                    if (i > 0) delay(snippetLineDelayMs().toLong())
+                    ssh?.write(codec.encodeText(w)) ?: return@withLock
+                }
+            }
+        }
     }
 
     /** Asks the server to close; the reader loop then ends the session. */

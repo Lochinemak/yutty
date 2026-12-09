@@ -68,6 +68,7 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import xyz.n631023.yutty.ui.common.hideSecretFromAccessibility
 import xyz.n631023.yutty.AppGraph
 import xyz.n631023.yutty.R
 import xyz.n631023.yutty.data.KeyStatus
@@ -240,7 +241,7 @@ fun ImportKeyScreen(
                         label = { Text(stringResource(R.string.import_passphrase)) },
                         isError = status is KeyStatus.WrongPassphrase,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().hideSecretFromAccessibility(vm.passphrase),
                     )
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {

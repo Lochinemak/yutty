@@ -50,7 +50,7 @@ fun SavedPasswordField(
             hasStored && newPassword == null -> ({ Text(stringResource(savedHint)) })
             else -> null
         },
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().hideSecretFromAccessibility(field),
     )
     if (hasStored && !forgetting) {
         TextButton(onClick = {

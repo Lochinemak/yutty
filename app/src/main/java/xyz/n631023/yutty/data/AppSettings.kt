@@ -37,6 +37,14 @@ class AppSettings(context: Context, scope: CoroutineScope) {
         }
     }
 
+    /** The terminal encoding the user picked for a host on this device. */
+    fun encodingFor(hostId: String): String? =
+        if (::prefs.isInitialized) prefs.getString("encoding.$hostId", null) else null
+
+    fun rememberEncoding(hostId: String, encoding: String) {
+        if (::prefs.isInitialized) prefs.edit { putString("encoding.$hostId", encoding) }
+    }
+
     fun update(transform: (TerminalPrefs) -> TerminalPrefs) {
         val next = transform(_terminal.value)
         _terminal.value = next

@@ -61,39 +61,51 @@ pub fn materialize_strings(entries: Option<&BTreeMap<String, Entry>>) -> Vec<Str
     rows.into_iter().map(|r| r.0.clone()).collect()
 }
 
-pub fn materialize_settings(settings: &BTreeMap<String, Register>) -> Result<Map<String, Value>> {
-    struct Active<'a> {
-        key: &'a String,
-        path: Vec<String>,
-        winner: &'a Candidate,
-    }
-    let mut active: Vec<Active> = Vec::new();
+/// One setting leaf whose winner is a value, and whether the snapshot shows
+/// it (of overlapping paths only the highest-ranked winner is shown).
+pub struct ActiveSetting<'a> {
+    pub key: &'a String,
+    pub path: Vec<String>,
+    pub register: &'a Register,
+    pub selected: bool,
+}
+
+/// The live setting leaves in encoded-key order, with the selection rule
+/// of materialize.md applied.
+pub fn active_settings(settings: &BTreeMap<String, Register>) -> Result<Vec<ActiveSetting<'_>>> {
+    let mut active: Vec<ActiveSetting> = Vec::new();
     for (k, reg) in settings {
-        let w = reg.winner();
-        if !w.is_tombstone() {
-            active.push(Active { key: k, path: decode_setting_path(k)?, winner: w });
+        if !reg.winner().is_tombstone() {
+            active.push(ActiveSetting { key: k, path: decode_setting_path(k)?, register: reg, selected: false });
         }
     }
     active.sort_by(|a, b| cmp_utf16(a.key, b.key));
 
-    let mut ranked: Vec<&Active> = active.iter().collect();
-    ranked.sort_by(|a, b| cmp_candidates(b.winner, a.winner).then_with(|| cmp_utf16(a.key, b.key)));
-    let mut selected: Vec<&[String]> = Vec::new();
-    for e in &ranked {
-        let overlaps = selected.iter().any(|s| {
-            (s.len() < e.path.len() && e.path.starts_with(s)) || (e.path.len() < s.len() && s.starts_with(&e.path))
+    let mut ranked: Vec<usize> = (0..active.len()).collect();
+    ranked.sort_by(|&a, &b| {
+        cmp_candidates(active[b].register.winner(), active[a].register.winner()).then_with(|| cmp_utf16(active[a].key, active[b].key))
+    });
+    let mut chosen: Vec<usize> = Vec::new();
+    for i in ranked {
+        let p = &active[i].path;
+        let overlaps = chosen.iter().any(|&j| {
+            let s = &active[j].path;
+            (s.len() < p.len() && p.starts_with(s)) || (p.len() < s.len() && s.starts_with(p))
         });
         if !overlaps {
-            selected.push(&e.path);
+            chosen.push(i);
         }
     }
+    for i in chosen {
+        active[i].selected = true;
+    }
+    Ok(active)
+}
 
+pub fn materialize_settings(settings: &BTreeMap<String, Register>) -> Result<Map<String, Value>> {
     let mut out = Map::new();
-    for e in &active {
-        if !selected.contains(&e.path.as_slice()) {
-            continue;
-        }
-        let value = e.winner.payload.value().cloned().unwrap_or(Value::Null);
+    for e in active_settings(settings)?.iter().filter(|e| e.selected) {
+        let value = e.register.winner().payload.value().cloned().unwrap_or(Value::Null);
         insert_path(&mut out, &e.path, value)?;
     }
     Ok(out)

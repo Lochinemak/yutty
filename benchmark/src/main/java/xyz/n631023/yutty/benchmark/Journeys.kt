@@ -12,7 +12,7 @@ fun MacrobenchmarkScope.awaitHosts() {
     device.wait(Until.hasObject(By.text("Hosts")), TIMEOUT)
 }
 
-/** Host list → new-host form → back → settings → back. */
+/** Host list → new-host form, settings and sync, keychain, forwarding, back each time. */
 fun MacrobenchmarkScope.browse() {
     device.findObject(By.text("Add host"))?.click()
     device.wait(Until.hasObject(By.text("New host")), TIMEOUT)
@@ -20,8 +20,18 @@ fun MacrobenchmarkScope.browse() {
     awaitHosts()
     device.findObject(By.desc("Settings"))?.click()
     device.wait(Until.hasObject(By.text("Diagnostics")), TIMEOUT)
+    device.findObject(By.text("Sync with the desktop"))?.click()
+    device.wait(Until.hasObject(By.text("Store")), TIMEOUT)
+    device.pressBack()
+    device.wait(Until.hasObject(By.text("Diagnostics")), TIMEOUT)
     device.pressBack()
     awaitHosts()
+    for (screen in listOf("Keychain", "Port forwarding")) {
+        device.findObject(By.desc(screen))?.click()
+        device.waitForIdle()
+        device.pressBack()
+        awaitHosts()
+    }
 }
 
 /** Settings → Diagnostics → Terminal demo, ready to flood. */

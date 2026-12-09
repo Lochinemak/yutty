@@ -50,6 +50,8 @@ desktop's v1 "smart merge" for non-convergent devices.
 | [resolve.md](resolve.md) | From a saved host to the connection to open: group defaults, identities and keys, auth method, placeholders, keepalive, proxies and jump hosts. |
 | [forwarding.md](forwarding.md) | Port-forwarding rules as saved, how Yutty dials proxies and chains jump hosts, and how it runs local, remote and dynamic forwards. |
 | [drive.md](drive.md) | Where the desktop keeps the sync file in Google Drive (`appDataFolder`), and how Yutty authorizes, reads, writes and verifies it. |
+| [terminal.md](terminal.md) | Snippets (fields, the exact bytes a snippet is typed as) and terminal encodings (`charset` → UTF-8 or GB18030). |
+| [conflicts.md](conflicts.md) | Which concurrent writes the desktop lists as conflicts, in what order, which are secret, and how picking one resolves it. |
 
 Each document ends with an "Edge cases & test ideas" section listing inputs to
 run against the desktop oracle.

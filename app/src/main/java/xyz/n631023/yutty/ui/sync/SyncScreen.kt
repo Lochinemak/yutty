@@ -1,6 +1,5 @@
 package xyz.n631023.yutty.ui.sync
 
-import android.app.Activity
 import android.app.PendingIntent
 import android.content.Intent
 import android.text.format.DateUtils
@@ -57,7 +56,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import xyz.n631023.yutty.ui.files.FileIcons
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
@@ -176,14 +177,12 @@ class SyncViewModel(private val graph: AppGraph) : ViewModel() {
         }
     }
 
-    /** Google's UI came back. `data == null`: the user backed out. */
+    /** Google's UI came back, whatever the result: the intent says why. */
     fun onAuthResult(data: Intent?) = viewModelScope.launch {
-        if (data == null) {
-            signingIn = false
-            return@launch
-        }
         try {
             finishDrive(graph.driveAuth.tokenFrom(data))
+        } catch (e: DriveAuth.Cancelled) {
+            signingIn = false
         } catch (e: Exception) {
             signingIn = false
             _messages.tryEmit(SyncMessage.Res(R.string.sync_drive_unavailable, e.message ?: e.javaClass.simpleName))
@@ -246,13 +245,19 @@ class SyncViewModel(private val graph: AppGraph) : ViewModel() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SyncScreen(graph: AppGraph, onBack: () -> Unit, vm: SyncViewModel = viewModel { SyncViewModel(graph) }) {
+fun SyncScreen(
+    graph: AppGraph,
+    onBack: () -> Unit,
+    onConflicts: () -> Unit = {},
+    vm: SyncViewModel = viewModel { SyncViewModel(graph) },
+) {
     val state by vm.state.collectAsStateWithLifecycle()
+    val conflicts by graph.conflictCount.collectAsStateWithLifecycle()
     val draft by vm.draft.collectAsStateWithLifecycle()
     val store by vm.store.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     val authLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { r ->
-        vm.onAuthResult(r.data.takeIf { r.resultCode == Activity.RESULT_OK })
+        vm.onAuthResult(r.data)
     }
     LaunchedEffect(vm) {
         vm.authIntents.collect { authLauncher.launch(IntentSenderRequest.Builder(it).build()) }
@@ -296,6 +301,13 @@ fun SyncScreen(graph: AppGraph, onBack: () -> Unit, vm: SyncViewModel = viewMode
             )
             AnimatedVisibility(state.configured) {
                 StatusCard(state, onSync = vm::syncNow, onAdopt = { confirmAdopt = true })
+            }
+            AnimatedVisibility(conflicts > 0) {
+                OutlinedButton(onClick = onConflicts, modifier = Modifier.fillMaxWidth()) {
+                    Icon(FileIcons.Conflict, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(pluralStringResource(R.plurals.conflicts_count, conflicts, conflicts))
+                }
             }
             AnimatedVisibility(state.configured) {
                 Row(verticalAlignment = Alignment.CenterVertically) {

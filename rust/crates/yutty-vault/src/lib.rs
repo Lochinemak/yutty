@@ -1,3 +1,4 @@
+pub mod conflicts;
 pub mod crdt;
 pub mod envelope;
 pub mod forwarding;
@@ -7,4 +8,5 @@ pub mod keys;
 pub mod replica;
 pub mod resolve;
 pub mod s3;
+pub mod snippets;
 pub mod sync;

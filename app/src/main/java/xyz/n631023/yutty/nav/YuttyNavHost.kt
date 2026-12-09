@@ -32,6 +32,7 @@ import xyz.n631023.yutty.ui.keychain.KeychainScreen
 import xyz.n631023.yutty.ui.settings.LicensesScreen
 import xyz.n631023.yutty.ui.settings.SettingsScreen
 import xyz.n631023.yutty.ui.sync.DeletionConfirmationDialog
+import xyz.n631023.yutty.ui.sync.ConflictsScreen
 import xyz.n631023.yutty.ui.sync.SyncScreen
 import xyz.n631023.yutty.ui.terminal.TerminalScreen
 
@@ -100,7 +101,8 @@ fun YuttyNavHost(graph: AppGraph) {
                             onEditIdentity = { backStack.add(EditIdentityRoute(it)) },
                         )
                     }
-                    entry<SyncRoute> { SyncScreen(graph = graph, onBack = pop) }
+                    entry<SyncRoute> { SyncScreen(graph = graph, onBack = pop, onConflicts = { backStack.add(ConflictsRoute) }) }
+                    entry<ConflictsRoute> { ConflictsScreen(graph = graph, onBack = pop) }
                     entry<ForwardingRoute> { ForwardingScreen(graph = graph, onBack = pop) }
                     entry<ImportKeyRoute> { ImportKeyScreen(graph = graph, onDone = pop) }
                     entry<EditIdentityRoute> { key ->

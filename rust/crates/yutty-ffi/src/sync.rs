@@ -259,10 +259,8 @@ fn record(sec: &mut Map<String, Value>, now: i64, result: Result<&str, &FfiError
 impl Vault {
     pub fn s3_settings(&self) -> Option<S3Settings> {
         let r = self.inner.lock().unwrap();
+        // Shown even while Drive is in use: switching back needs no retyping.
         let sec = section(&r.local);
-        if provider(&sec) != Some(SyncProvider::S3) {
-            return None;
-        }
         let c = config(&sec)?;
         Some(S3Settings {
             endpoint: c.endpoint,
@@ -303,11 +301,15 @@ impl Vault {
             if let Some(v) = secret(input.session_token, "sessionToken") {
                 c.insert("sessionToken".into(), v);
             }
+            if c != old {
+                // Another server: whether it honors If-Match is unknown again.
+                sec.remove("ifMatch");
+            }
             let mut changed = c != old || provider(&sec) != Some(SyncProvider::S3);
             changed |= set_master_password(&mut sec, input.master_password);
+            // The Drive account stays saved for switching back.
             sec.insert("s3".into(), Value::Object(c));
             sec.insert("provider".into(), json!("s3"));
-            sec.remove("gdrive");
             if changed {
                 forget_remote(&mut sec);
             }
@@ -433,10 +435,8 @@ impl Vault {
     pub fn drive_settings(&self) -> Option<DriveSettings> {
         let r = self.inner.lock().unwrap();
         let sec = section(&r.local);
-        (provider(&sec) == Some(SyncProvider::GoogleDrive)).then(|| DriveSettings {
-            account: drive_account(&sec).unwrap_or_default(),
-            has_master_password: text(&sec, "masterPassword").is_some(),
-        })
+        // Saved even while S3 is in use; `sync_status().provider` says which is.
+        drive_account(&sec).map(|account| DriveSettings { account, has_master_password: text(&sec, "masterPassword").is_some() })
     }
 
     /// Switches sync to Google Drive under `account`. A different account,
@@ -452,9 +452,8 @@ impl Vault {
                 || provider(&sec) != Some(SyncProvider::GoogleDrive);
             changed |= set_master_password(&mut sec, master_password);
             sec.insert("gdrive".into(), json!({"account": account}));
+            // The S3 settings stay saved for switching back.
             sec.insert("provider".into(), json!("gdrive"));
-            sec.remove("s3");
-            sec.remove("ifMatch");
             if changed {
                 forget_remote(&mut sec);
             }
@@ -973,7 +972,8 @@ mod tests {
         v.save_drive_settings("me@example.com".into(), PasswordChange::Keep).unwrap();
         let st = v.sync_status();
         assert_eq!((st.provider, st.configured), (Some(SyncProvider::GoogleDrive), true));
-        assert!(v.s3_settings().is_none());
+        // S3's settings stay for switching back, but S3 is not in use.
+        assert!(v.s3_settings().is_some());
         assert!(v.s3_download_request(false).is_err());
         let d = v.drive_settings().unwrap();
         assert_eq!((d.account.as_str(), d.has_master_password), ("me@example.com", true));
@@ -1003,6 +1003,13 @@ mod tests {
         assert_eq!(v.sync_status().pending_changes, Some(false));
         let Remote::V2 { state, .. } = open_remote(Some(&store), "master").unwrap() else { panic!() };
         assert!(yutty_vault::crdt::materialize_payload(&state, 0).unwrap()["hosts"].as_array().unwrap().is_empty());
+                // Back to S3 and to Drive again: nothing to retype, the cache is dropped each time.
+        v.save_s3_settings(input(PasswordChange::Keep)).unwrap();
+        assert_eq!(v.sync_status().provider, Some(SyncProvider::S3));
+        assert_eq!(v.drive_settings().map(|d| d.account).as_deref(), Some("me@example.com"));
+        v.save_drive_settings("me@example.com".into(), PasswordChange::Keep).unwrap();
+        assert_eq!(v.sync_status().provider, Some(SyncProvider::GoogleDrive));
+        assert_eq!(v.drive_known_checksum(), None);
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -1029,6 +1036,60 @@ mod tests {
         v.drive_adopt_remote(desk_file(&other, 0), Some("m9".into())).unwrap();
         assert_eq!(v.drive_known_checksum().as_deref(), Some("m9"));
         assert_eq!(v.hosts().len(), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn concurrent_edits_show_as_conflicts_and_resolve() {
+        let dir = tempdir();
+        let v = open(&dir);
+        v.save_drive_settings("me@example.com".into(), PasswordChange::Set { value: "master".into() }).unwrap();
+        let base = apply_batch(&State::default(), "desk", 1, &[host("h1", "Base")]).unwrap();
+        assert!(matches!(drive(&v, file(&desk_file(&base, 0), "m0", 0)).unwrap(), SyncStep::Done { .. }));
+        assert!(v.conflicts().unwrap().is_empty());
+
+        // Both sides rename the host without seeing the other.
+        let set = |label: &str| Mutation::EntityFieldSet {
+            collection: "hosts".into(),
+            entity_id: "h1".into(),
+            field: "label".into(),
+            value: json!(label),
+        };
+        v.apply(|_| Ok(vec![set("Phone")])).unwrap();
+        let desk = apply_batch(&base, "desk", 2, &[set("Desk")]).unwrap();
+        drive(&v, file(&desk_file(&desk, 1), "m1", 0)).unwrap();
+
+        let list = v.conflicts().unwrap();
+        assert_eq!(list.len(), 1);
+        let c = &list[0];
+        assert_eq!((c.kind, c.collection.as_deref(), c.field.as_deref()), (crate::library::ConflictKind::Field, Some("hosts"), Some("label")));
+        let mine = c.choices.iter().find(|k| k.this_device).unwrap();
+        assert_eq!(mine.value_json.as_deref(), Some("\"Phone\""));
+        assert!(c.choices.iter().any(|k| !k.this_device && k.value_json.as_deref() == Some("\"Desk\"")));
+
+        // A stale key is refused; the right one keeps the phone's value.
+        assert!(v.resolve_conflict(c.key.clone(), "nobody:1".into()).is_err());
+        v.resolve_conflict(c.key.clone(), mine.dot.clone()).unwrap();
+        assert!(v.conflicts().unwrap().is_empty());
+        assert_eq!(v.hosts()[0].label, "Phone");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn snippets_are_read_from_the_vault() {
+        let dir = tempdir();
+        let v = open(&dir);
+        let sn = Mutation::EntityUpsert {
+            collection: "snippets".into(),
+            entity_id: "s1".into(),
+            value: json!({"label": "L", "command": "a\nb", "multiLineRunMode": "lineDelay", "package": " ops "}).as_object().unwrap().clone(),
+            position: Some(json!(0)),
+        };
+        v.apply(|_| Ok(vec![sn])).unwrap();
+        let list = v.snippets();
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].line_delay, list[0].package.as_deref(), list[0].script), (true, Some("ops"), false));
+        assert_eq!(crate::library::snippet_writes(list[0].clone(), true), vec!["a\r", "b\r"]);
         std::fs::remove_dir_all(dir).ok();
     }
 }

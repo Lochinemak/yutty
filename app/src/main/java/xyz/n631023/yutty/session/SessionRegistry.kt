@@ -27,6 +27,8 @@ class SessionRegistry(
     private val vault: CompletableDeferred<Vault>,
     private val prefs: () -> TerminalPrefs,
     private val scope: CoroutineScope,
+    /** The encoding the user picked for a host on this device, if any. */
+    private val rememberedEncoding: (String) -> String? = { null },
 ) {
     private val _sessions = MutableStateFlow<List<TerminalSession>>(emptyList())
     val sessions: StateFlow<List<TerminalSession>> = _sessions.asStateFlow()
@@ -39,6 +41,7 @@ class SessionRegistry(
             vault = vault,
             prefs = prefs(),
             parent = scope,
+            initialEncoding = rememberedEncoding(host.id) ?: host.encoding,
             onEnded = { refreshService() },
         )
         _sessions.update { it + session }
