@@ -26,12 +26,14 @@
 //!     → the snapshot after Yutty's host editor saves `input`
 //!   {"op":"conflicts","state":S} → [{"key","address","secret","candidates":[…]}]
 //!   {"op":"resolveConflict","state":S,"device":D,"now":T,"key":K,"dot":"dev:n"} → S
+//!   {"op":"moveGroup","state":S,"device":D,"now":T,"from":G,"name":N,"parent":P|null}
+//!     → S after Yutty renames or moves group G
 //! Each answer is {"ok":…} or {"error":"…","lineage":bool}.
 
 use std::process::ExitCode;
 
 use serde_json::{Value, json};
-use yutty_vault::conflicts;
+use yutty_vault::{conflicts, groups};
 use yutty_vault::crdt::{self, CrdtError, Mutation, State};
 use yutty_vault::envelope::{self, WriteMeta};
 
@@ -187,6 +189,13 @@ fn crdt_op(r: &Value) -> Result<Value, CrdtError> {
             let st = state("state")?;
             let m = conflicts::resolve(&st, text("key")?, text("dot")?)?;
             Ok(crdt::state_to_local_json(&crdt::apply_batch(&st, text("device")?, int("now")?, &[m])?))
+        }
+        "moveGroup" => {
+            let text = |k: &str| r.get(k).and_then(Value::as_str).ok_or_else(|| bad(k));
+            let st = state("state")?;
+            let parent = r.get("parent").and_then(Value::as_str);
+            let (_, ms) = groups::move_group(&st, text("from")?, text("name")?, parent).map_err(|e| CrdtError::Mutation(e.to_string()))?;
+            Ok(crdt::state_to_local_json(&crdt::apply_batch(&st, text("device")?, int("now")?, &ms)?))
         }
         "materialize" => Ok(Value::Object(crdt::materialize_payload(&state("state")?, int("syncedAt")?)?)),
         "payload" => {

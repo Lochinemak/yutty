@@ -2,6 +2,7 @@ pub mod conflicts;
 pub mod crdt;
 pub mod envelope;
 pub mod forwarding;
+pub mod groups;
 pub mod hosts;
 pub mod json;
 pub mod keys;

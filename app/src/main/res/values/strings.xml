@@ -346,4 +346,18 @@
         <item quantity="one">%d host</item>
         <item quantity="other">%d hosts</item>
     </plurals>
+    <string name="group_edit_title">Edit group</string>
+    <string name="group_name">Name</string>
+    <string name="group_parent">Parent group</string>
+    <string name="group_parent_none">None (top level)</string>
+    <string name="group_save">Save</string>
+    <string name="group_problem_empty">Enter a name</string>
+    <string name="group_problem_invalid">A name cannot contain / or \\</string>
+    <string name="group_problem_not_found">This group no longer exists</string>
+    <string name="group_problem_into_itself">A group cannot go inside itself</string>
+    <string name="group_problem_exists">“%1$s” already exists</string>
+    <string name="group_empty">No hosts in this group</string>
+    <string name="group_subgroups">Groups</string>
+    <string name="group_hosts">Hosts</string>
+    <string name="group_sync_note">Renaming changes every host and subgroup in it, on every device once synced.</string>
 </resources>

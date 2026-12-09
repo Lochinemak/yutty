@@ -1,5 +1,6 @@
 package xyz.n631023.yutty.data
 
+import xyz.n631023.yutty.core.GroupEditProblem
 import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -40,6 +41,10 @@ class VaultRepository(private val vault: CompletableDeferred<Vault>, scope: Coro
     override val identities: StateFlow<List<IdentitySummary>> = identityState.asStateFlow()
     private val ruleState = MutableStateFlow<List<ForwardRule>>(emptyList())
     private val snippetState = MutableStateFlow<List<SnippetRecord>>(emptyList())
+    private val groupState = MutableStateFlow<List<GroupSummary>>(emptyList())
+
+    /** Every host group, sorted by path. */
+    val groups: StateFlow<List<GroupSummary>> = groupState.asStateFlow()
     private val conflictCount = MutableStateFlow(0)
 
     /** The desktop's snippets. Read-only on the phone. */
@@ -67,6 +72,9 @@ class VaultRepository(private val vault: CompletableDeferred<Vault>, scope: Coro
         hostState.value = v.hosts().map { it.toSummary() }
         ruleState.value = v.forwardingRules().map { it.toRule() }
         snippetState.value = v.snippets()
+        groupState.value = v.groups().map {
+            GroupSummary(it.path, it.name, it.parent, it.hosts.toInt(), it.totalHosts.toInt())
+        }
         conflictCount.value = runCatching { v.conflicts().size }.getOrDefault(0)
         keyState.value = v.keys().map {
             KeySummary(
@@ -107,6 +115,16 @@ class VaultRepository(private val vault: CompletableDeferred<Vault>, scope: Coro
 
     /** Fields devices wrote different values to, in the desktop's order. */
     suspend fun conflictList(): List<ConflictRecord> = withContext(Dispatchers.IO) { vault.await().conflicts() }
+
+    /** What would stop renaming [path] to [name] under [parent], or `null`. */
+    suspend fun checkGroupEdit(path: String, name: String, parent: String?): GroupEditProblem? =
+        withContext(Dispatchers.IO) { vault.await().checkGroupEdit(path, name, parent) }
+
+    /**
+     * Renames or moves a group with everything in it, as the desktop does;
+     * returns the new path.
+     */
+    suspend fun editGroup(path: String, name: String, parent: String?): String = write { it.editGroup(path, name, parent) }
 
     /** Keeps one value of a conflict on every device (once uploaded). */
     suspend fun resolveConflict(key: String, dot: String) = write { it.resolveConflict(key, dot) }

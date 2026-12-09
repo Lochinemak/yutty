@@ -336,4 +336,18 @@
     <plurals name="hosts_group_count">
         <item quantity="other">%d 台主机</item>
     </plurals>
+    <string name="group_edit_title">编辑分组</string>
+    <string name="group_name">名称</string>
+    <string name="group_parent">父分组</string>
+    <string name="group_parent_none">无（顶层）</string>
+    <string name="group_save">保存</string>
+    <string name="group_problem_empty">请输入名称</string>
+    <string name="group_problem_invalid">名称不能包含 / 或 \\</string>
+    <string name="group_problem_not_found">这个分组已经不存在</string>
+    <string name="group_problem_into_itself">分组不能放到自己里面</string>
+    <string name="group_problem_exists">“%1$s”已经存在</string>
+    <string name="group_empty">这个分组里没有主机</string>
+    <string name="group_subgroups">分组</string>
+    <string name="group_hosts">主机</string>
+    <string name="group_sync_note">改名会同时改动其中所有主机和子分组，同步后在所有设备上生效。</string>
 </resources>

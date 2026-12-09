@@ -10,6 +10,7 @@ use std::time::Duration;
 use tokio::runtime::Runtime;
 
 mod forward;
+mod groups;
 mod library;
 mod sftp;
 mod ssh;

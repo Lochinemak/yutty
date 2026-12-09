@@ -28,3 +28,7 @@ import kotlinx.serialization.Serializable
 @Serializable data object ForwardingRoute : NavKey
 
 @Serializable data object ConflictsRoute : NavKey
+
+@Serializable data class GroupRoute(val path: String) : NavKey
+
+@Serializable data class EditGroupRoute(val path: String) : NavKey

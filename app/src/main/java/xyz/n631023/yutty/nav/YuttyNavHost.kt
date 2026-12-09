@@ -1,5 +1,7 @@
 package xyz.n631023.yutty.nav
 
+import xyz.n631023.yutty.ui.hosts.GroupEditScreen
+import xyz.n631023.yutty.ui.hosts.GroupScreen
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -78,12 +80,27 @@ fun YuttyNavHost(graph: AppGraph) {
                             onOpenSession = { backStack.add(TerminalRoute(it)) },
                             onOpenFiles = { backStack.add(FilesRoute(it)) },
                             onEdit = { backStack.add(EditHostRoute(it)) },
+                            onOpenGroup = { backStack.add(GroupRoute(it)) },
+                            onEditGroup = { backStack.add(EditGroupRoute(it)) },
                             onSettings = { backStack.add(SettingsRoute) },
                             onKeychain = { backStack.add(KeychainRoute) },
                             onSyncSettings = { backStack.add(SyncRoute) },
                             onForwarding = { backStack.add(ForwardingRoute) },
                         )
                     }
+                    entry<GroupRoute> { key ->
+                        GroupScreen(
+                            graph = graph,
+                            path = key.path,
+                            onBack = pop,
+                            onOpenGroup = { backStack.add(GroupRoute(it)) },
+                            onEditGroup = { backStack.add(EditGroupRoute(it)) },
+                            onEditHost = { backStack.add(EditHostRoute(it)) },
+                            onOpenSession = { backStack.add(TerminalRoute(it)) },
+                            onOpenFiles = { backStack.add(FilesRoute(it)) },
+                        )
+                    }
+                    entry<EditGroupRoute> { key -> GroupEditScreen(graph = graph, path = key.path, onDone = pop) }
                     entry<EditHostRoute> { key ->
                         HostEditScreen(
                             graph = graph,

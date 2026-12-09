@@ -1,16 +1,18 @@
 package xyz.n631023.yutty.ui.hosts
 
+import xyz.n631023.yutty.data.GroupSummary
+import androidx.compose.animation.Crossfade
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.AnimatedVisibility
-import kotlinx.coroutines.flow.update
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.ui.draw.rotate
-import androidx.compose.animation.core.animateFloatAsState
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
@@ -113,11 +115,13 @@ data class HostSection(val title: String?, val hosts: List<HostSummary>)
 data class HostListState(
     val loaded: Boolean = false,
     val total: Int = 0,
-    val sections: List<HostSection> = emptyList(),
-    /** A search is on: every matching group is shown open. */
+    /** Top-level groups; each opens its own page. */
+    val groups: List<GroupSummary> = emptyList(),
+    /** Hosts outside any group. */
+    val ungrouped: List<HostSummary> = emptyList(),
+    /** A search is on: matches from every group, by group path. */
     val searching: Boolean = false,
-    /** Groups the user opened; the rest start folded. */
-    val expanded: Set<String> = emptySet(),
+    val results: List<HostSection> = emptyList(),
 )
 
 class HostListViewModel(private val graph: AppGraph) : ViewModel() {
@@ -142,34 +146,29 @@ class HostListViewModel(private val graph: AppGraph) : ViewModel() {
 
     val query = MutableStateFlow("")
 
-    /** Opened groups; kept while the app runs, so returning from a session keeps them. */
-    private val expanded = MutableStateFlow<Set<String>>(emptySet())
-
-    fun toggle(group: String) = expanded.update { if (group in it) it - group else it + group }
-
-    val state: StateFlow<HostListState> = combine(graph.hosts.hosts, query, expanded) { hosts, q, open ->
+    val state: StateFlow<HostListState> = combine(graph.hosts.hosts, graph.vaultData.groups, query) { hosts, groups, q ->
         val needle = q.trim()
-        val matching = if (needle.isEmpty()) {
-            hosts
-        } else {
-            hosts.filter {
+        if (needle.isEmpty()) {
+            return@combine HostListState(
+                loaded = true,
+                total = hosts.size,
+                groups = groups.filter { it.parent == null }.sortedBy { it.name.lowercase() },
+                ungrouped = hosts.filter { it.group == null }.sortedBy { it.title.lowercase() },
+            )
+        }
+        val results = hosts
+            .filter {
                 it.title.contains(needle, true) || it.hostname.contains(needle, true) ||
                     it.username.contains(needle, true) || it.group.orEmpty().contains(needle, true)
             }
-        }
-        val sections = matching
             .groupBy { it.group }
             .toSortedMap(nullsLast(String.CASE_INSENSITIVE_ORDER))
             .map { (g, list) -> HostSection(g, list.sortedBy { it.title.lowercase() }) }
-        HostListState(loaded = true, total = hosts.size, sections = sections, searching = needle.isNotEmpty(), expanded = open)
+        HostListState(loaded = true, total = hosts.size, searching = true, results = results)
     }.flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), HostListState())
 
     val sessions = graph.sessions.sessions
-
-    fun connect(host: HostSummary): String = graph.sessions.open(host).id
-
-    fun openFiles(host: HostSummary): String = graph.sessions.openFiles(host).id
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -179,6 +178,8 @@ fun HostListScreen(
     onOpenSession: (String) -> Unit,
     onOpenFiles: (String) -> Unit,
     onEdit: (String?) -> Unit,
+    onOpenGroup: (String) -> Unit,
+    onEditGroup: (String) -> Unit,
     onSettings: () -> Unit,
     onKeychain: () -> Unit,
     onSyncSettings: () -> Unit,
@@ -187,45 +188,21 @@ fun HostListScreen(
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
     val query by vm.query.collectAsStateWithLifecycle()
+    // The one host whose edit button is showing, if any.
+    var revealedHost by rememberSaveable { mutableStateOf<String?>(null) }
     val sessions by vm.sessions.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     val scroll = TopAppBarDefaults.enterAlwaysScrollBehavior()
-    val context = LocalContext.current
-    val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
-    val unsupportedText = stringResource(R.string.hosts_unsupported)
     val syncState by vm.sync.collectAsStateWithLifecycle()
     val pullState = rememberPullToRefreshState()
     var pulling by remember { mutableStateOf(false) }
     val resources = LocalResources.current
 
-    val connect: (HostSummary) -> Unit = { host ->
-        if (!host.supported) {
-            scope.launch { snackbar.showSnackbar(unsupportedText.format(host.protocol)) }
-        } else {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
-                PackageManager.PERMISSION_GRANTED
-            ) {
-                notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
-            }
-            onOpenSession(vm.connect(host))
-        }
-    }
-    val openFiles: (HostSummary) -> Unit = { host ->
-        if (!host.supported) {
-            scope.launch { snackbar.showSnackbar(unsupportedText.format(host.protocol)) }
-        } else {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
-                PackageManager.PERMISSION_GRANTED
-            ) {
-                notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
-            }
-            onOpenFiles(vm.openFiles(host))
-        }
-    }
+    val actions = rememberHostActions(graph, snackbar, onOpenSession, onOpenFiles)
+    // The one group whose edit button is showing, if any.
+    var revealedGroup by rememberSaveable { mutableStateOf<String?>(null) }
 
     Scaffold(
         modifier = Modifier.nestedScroll(scroll.nestedScrollConnection),
@@ -317,42 +294,115 @@ fun HostListScreen(
                 if (state.loaded && state.total == 0) {
                     item(key = "empty", contentType = "empty") { EmptyHosts() }
                 }
-                val grouped = state.sections.any { it.title != null }
-                state.sections.forEach { section ->
-                    val group = section.title
-                    // Hosts outside any group are always shown; a group opens on tap.
-                    val open = group == null || state.searching || group in state.expanded
-                    if (group != null) {
-                        item(key = "g:$group", contentType = "group") {
-                            GroupRow(
-                                name = group,
-                                count = section.hosts.size,
-                                open = open,
-                                enabled = !state.searching,
-                                onClick = { vm.toggle(group) },
+                if (!state.searching) {
+                    items(state.groups, key = { "g:${it.path}" }, contentType = { "group" }) { g ->
+                        GroupRow(
+                            group = g,
+                            revealed = revealedGroup == g.path,
+                            onReveal = { revealedGroup = if (revealedGroup == g.path) null else g.path },
+                            onOpen = { onOpenGroup(g.path) },
+                            onEdit = { onEditGroup(g.path) },
+                            modifier = Modifier.animateItem(),
+                        )
+                    }
+                    if (state.groups.isNotEmpty() && state.ungrouped.isNotEmpty()) {
+                        item(key = "ungrouped", contentType = "header") { SectionLabel(stringResource(R.string.hosts_ungrouped), Modifier.animateItem()) }
+                    }
+                    items(state.ungrouped, key = { it.id }, contentType = { "host" }) { host ->
+                        HostRow(
+                            host = host,
+                            revealed = revealedHost == host.id,
+                            onReveal = { revealedHost = if (revealedHost == host.id) null else host.id },
+                            onClick = { actions.connect(host) },
+                            onFiles = { actions.openFiles(host) },
+                            onEdit = { onEdit(host.id) },
+                            modifier = Modifier.animateItem(),
+                        )
+                    }
+                }
+                if (state.searching) {
+                    state.results.forEach { section ->
+                        item(key = "r:${section.title}", contentType = "header") {
+                            SectionLabel(section.title ?: stringResource(R.string.hosts_ungrouped), Modifier.animateItem())
+                        }
+                        items(section.hosts, key = { it.id }, contentType = { "host" }) { host ->
+                            HostRow(
+                                host = host,
+                                revealed = revealedHost == host.id,
+                                onReveal = { revealedHost = if (revealedHost == host.id) null else host.id },
+                                onClick = { actions.connect(host) },
+                                onFiles = { actions.openFiles(host) },
+                                onEdit = { onEdit(host.id) },
                                 modifier = Modifier.animateItem(),
                             )
                         }
-                    } else if (grouped) {
-                        item(key = "g:", contentType = "header") {
-                            Text(
-                                text = stringResource(R.string.hosts_ungrouped),
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier
-                                    .animateItem()
-                                    .padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 4.dp),
-                            )
-                        }
                     }
-                    if (!open) return@forEach
-                    items(section.hosts, key = { it.id }, contentType = { "host" }) { host ->
-                        HostRow(
-                            host = host,
-                            onClick = { connect(host) },
-                            onFiles = { openFiles(host) },
-                            onEdit = { onEdit(host.id) },
-                            modifier = Modifier.animateItem(),
+                }
+            }
+        }
+    }
+}
+
+/** A small heading inside the list. */
+@Composable
+internal fun SectionLabel(text: String, modifier: Modifier = Modifier) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelLarge,
+        color = MaterialTheme.colorScheme.primary,
+        modifier = modifier.padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 4.dp),
+    )
+}
+
+/**
+ * A group: tapping it opens its page. Tapping its folder icon shows an edit
+ * button in place of the chevron, as a host's avatar does.
+ */
+@Composable
+internal fun GroupRow(
+    group: GroupSummary,
+    revealed: Boolean,
+    onReveal: () -> Unit,
+    onOpen: () -> Unit,
+    onEdit: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        onClick = onOpen,
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp)) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MaterialTheme.colorScheme.primaryContainer)
+                    .clickable(onClickLabel = stringResource(R.string.edit_title), onClick = onReveal),
+            ) {
+                Icon(FileIcons.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(22.dp))
+            }
+            Column(Modifier.weight(1f).padding(horizontal = 14.dp, vertical = 4.dp)) {
+                Text(group.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    pluralStringResource(R.plurals.hosts_group_count, group.totalHosts, group.totalHosts),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Crossfade(revealed, label = "group-action") { shown ->
+                if (shown) {
+                    IconButton(onClick = onEdit) {
+                        Icon(Icons.Filled.Edit, contentDescription = stringResource(R.string.group_edit_title))
+                    }
+                } else {
+                    Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }
@@ -361,49 +411,20 @@ fun HostListScreen(
     }
 }
 
-/** A folded or open group: its name, how many hosts it has, and a chevron. */
+/**
+ * One host. Its edit button stays hidden until the avatar is tapped, so the
+ * list shows names, not a column of pencils; [revealed] says it is shown.
+ */
 @Composable
-private fun GroupRow(name: String, count: Int, open: Boolean, enabled: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
-    val turn by animateFloatAsState(if (open) 90f else 0f, MaterialTheme.motionScheme.fastSpatialSpec(), label = "chevron")
-    Surface(
-        onClick = onClick,
-        enabled = enabled,
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        modifier = modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(MaterialTheme.colorScheme.primaryContainer),
-            ) {
-                Icon(FileIcons.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(22.dp))
-            }
-            Column(Modifier.weight(1f).padding(horizontal = 14.dp)) {
-                Text(name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(
-                    pluralStringResource(R.plurals.hosts_group_count, count, count),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            if (enabled) {
-                Icon(
-                    Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.rotate(turn),
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun HostRow(host: HostSummary, onClick: () -> Unit, onFiles: () -> Unit, onEdit: () -> Unit, modifier: Modifier = Modifier) {
+internal fun HostRow(
+    host: HostSummary,
+    revealed: Boolean,
+    onReveal: () -> Unit,
+    onClick: () -> Unit,
+    onFiles: () -> Unit,
+    onEdit: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = modifier
@@ -412,7 +433,14 @@ private fun HostRow(host: HostSummary, onClick: () -> Unit, onFiles: () -> Unit,
             .alpha(if (host.supported) 1f else 0.5f)
             .padding(start = 16.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
     ) {
-        Avatar(host.title, host.id, Modifier.sharedHostElement("avatar-${host.id}"))
+        Avatar(
+            host.title,
+            host.id,
+            Modifier
+                .sharedHostElement("avatar-${host.id}")
+                .clip(RoundedCornerShape(13.dp))
+                .clickable(onClickLabel = stringResource(R.string.edit_title), onClick = onReveal),
+        )
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
             Text(
@@ -444,8 +472,14 @@ private fun HostRow(host: HostSummary, onClick: () -> Unit, onFiles: () -> Unit,
                 Icon(FileIcons.Folder, contentDescription = stringResource(R.string.files_title))
             }
         }
-        IconButton(onClick = onEdit) {
-            Icon(Icons.Filled.Edit, contentDescription = stringResource(R.string.edit_title))
+        AnimatedVisibility(
+            revealed,
+            enter = fadeIn() + expandHorizontally(expandFrom = Alignment.Start),
+            exit = fadeOut() + shrinkHorizontally(shrinkTowards = Alignment.Start),
+        ) {
+            IconButton(onClick = onEdit) {
+                Icon(Icons.Filled.Edit, contentDescription = stringResource(R.string.edit_title))
+            }
         }
     }
 }

@@ -312,3 +312,84 @@ test('a Yutty-built file decrypts and validates on the desktop', async () => {
   const state = cs.validateConvergentSyncPayload(file.meta, back);
   assert.equal(canon(stateJson(state)), canon(merged));
 });
+
+test('group rename and move agree with the desktop', async () => {
+  const gp = await import(`${process.env.NETCATTY_DIR}/domain/hostGroupPathMutations.ts`);
+  const p0: any = {
+    hosts: [
+      { id: 'h1', label: 'web-a', hostname: 'a', group: 'prod/web' },
+      { id: 'h2', label: 'api', hostname: 'b', group: 'prod' },
+      { id: 'h3', label: 'deep', hostname: 'c', group: 'prod/web/a' },
+      { id: 'h4', label: 'bench', hostname: 'd', group: 'lab' },
+      { id: 'h5', label: 'imp', hostname: 'e', group: 'imported/x' },
+      { id: 'h6', label: 'loose', hostname: 'f' },
+      { id: 'h7', label: 'prodlike', hostname: 'g', group: 'production' },
+    ],
+    keys: [], identities: [], snippets: [
+      { id: 's1', label: 's1', command: 'ls', targetGroups: ['prod/web', 'lab', ' prod / web '] },
+      { id: 's2', label: 's2', command: 'w', targetGroups: ['production'] },
+      { id: 's3', label: 's3', command: 'id' },
+    ],
+    customGroups: ['prod', 'prod/web', 'prod/web/a', 'lab', 'ops', 'production'],
+    groupConfigs: [
+      { path: 'prod', order: 1000, username: 'root' },
+      { path: 'prod/web', order: 2000, port: 2222, notes: 'web tier' },
+      { path: 'ops', order: 5000 },
+    ],
+  };
+  const s0 = cs.applyLegacySyncPayload(cs.createConvergentSyncState(), {} as any, p0, 'desk', 1000);
+  const s0Json = stateJson(s0);
+  const mat = (s: any) => cs.materializeSyncPayloadFromConvergentState(s, { syncedAt: 1 });
+  const base = mat(s0);
+
+  // The desktop's commitGroupPathChange on a payload.
+  const inSub = (p: string, root: string) => p === root || p.startsWith(`${root}/`);
+  const ren = (p: string, from: string, to: string) => (inSub(p, from) ? to + p.slice(from.length) : p);
+  const desktopRename = (p: any, from: string, to: string) => ({
+    ...p,
+    customGroups: [...new Set<string>(p.customGroups.map((g: string) => ren(g, from, to)))],
+    groupConfigs: p.groupConfigs.map((c: any) => (inSub(c.path, from) ? { ...c, path: ren(c.path, from, to) } : c)),
+    hosts: p.hosts.map((h: any) => (h.group && inSub(h.group, from) ? { ...h, group: ren(h.group, from, to) } : h)),
+    snippets: gp.remapSnippetTargetGroupPaths(p.snippets, from, to),
+  });
+
+  const cases: [string, string, string | null, string][] = [
+    ['prod', 'live', null, 'live'],
+    ['prod/web', 'web', 'lab', 'lab/web'],
+    ['prod/web', 'frontend', 'prod', 'prod/frontend'],
+    ['prod/web/a', 'a', null, 'a'],
+    ['lab', 'lab', 'ops', 'ops/lab'],
+    ['ops', 'tools', 'prod/web', 'prod/web/tools'],
+    ['imported', 'ssh', null, 'ssh'],
+  ];
+  const got = yutty(cases.map(([from, name, parent]) => ({ op: 'moveGroup', state: s0Json, device: 'yutty', now: 2000, from, name, parent })));
+  const pick = (p: any) => ({ hosts: p.hosts, customGroups: p.customGroups, groupConfigs: p.groupConfigs, snippets: p.snippets });
+  cases.forEach(([from, , , to], i) => {
+    assert.equal(got[i].error, undefined, `${from} → ${to}: ${got[i].error}`);
+    const y = cs.hydrateConvergentSyncState(JSON.stringify(got[i].ok));
+    const d = cs.applyLegacySyncPayload(s0, base, desktopRename(base, from, to), 'desk2', 2000);
+    assert.equal(canon(pick(mat(y))), canon(pick(mat(d))), `${from} → ${to}: result differs from the desktop's`);
+    // The desktop accepts Yutty's state and merges it with its own edit.
+    const merged = cs.mergeConvergentSyncStates(y, d);
+    for (const st of [y, merged]) {
+      cs.validateConvergentSyncPayload({ syncSchemaVersion: 2 }, cs.withConvergentSyncEnvelope(st, { syncedAt: 1 }));
+    }
+    assert.equal(canon(pick(mat(merged))), canon(pick(mat(d))), `${from} → ${to}: merge changed the result`);
+  });
+
+  // A desktop edit made at the same time survives the move: the new host
+  // stays in the old path, as two desktops would leave it.
+  const concurrent = cs.applyLegacySyncPayload(s0, base, { ...base, hosts: [...base.hosts, { id: 'h9', label: 'late', hostname: 'z', group: 'prod/web' }] }, 'desk3', 2500);
+  const y0 = cs.hydrateConvergentSyncState(JSON.stringify(got[0].ok));
+  const both = mat(cs.mergeConvergentSyncStates(y0, concurrent));
+  assert.equal(both.hosts.find((h: any) => h.id === 'h9').group, 'prod/web');
+  assert.equal(both.hosts.find((h: any) => h.id === 'h1').group, 'live/web');
+
+  // Refusals: collisions (also with a path known only through hosts),
+  // moves into the group itself, bad names.
+  const refused = yutty([
+    ['lab', 'prod', null], ['lab', 'production', null], ['prod', 'x', 'prod/web'], ['prod', 'a/b', null], ['prod', ' ', null], ['nope', 'x', null],
+  ].map(([from, name, parent]) => ({ op: 'moveGroup', state: s0Json, device: 'yutty', now: 2000, from, name, parent })));
+  refused.forEach((a, i) => assert.ok(a.error, `refusal ${i} was accepted`));
+  console.log(`  ${cases.length} group moves match the desktop, ${refused.length} refused`);
+});

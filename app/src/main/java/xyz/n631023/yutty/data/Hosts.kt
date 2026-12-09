@@ -67,6 +67,18 @@ data class HostDraft(
         )
 }
 
+/** A host group: `/`-separated [path], with host counts. */
+@Immutable
+data class GroupSummary(
+    val path: String,
+    val name: String,
+    val parent: String?,
+    /** Hosts directly in the group. */
+    val hosts: Int,
+    /** Hosts in the group and every subgroup. */
+    val totalHosts: Int,
+)
+
 interface HostRepository {
     val hosts: StateFlow<List<HostSummary>>
     suspend fun draft(id: String): HostDraft?

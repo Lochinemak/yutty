@@ -52,6 +52,7 @@ desktop's v1 "smart merge" for non-convergent devices.
 | [drive.md](drive.md) | Where the desktop keeps the sync file in Google Drive (`appDataFolder`), and how Yutty authorizes, reads, writes and verifies it. |
 | [terminal.md](terminal.md) | Snippets (fields, the exact bytes a snippet is typed as) and terminal encodings (`charset` → UTF-8 or GB18030). |
 | [conflicts.md](conflicts.md) | Which concurrent writes the desktop lists as conflicts, in what order, which are secret, and how picking one resolves it. |
+| [groups.md](groups.md) | Host groups: the tree, and what renaming or moving a group writes |
 
 Each document ends with an "Edge cases & test ideas" section listing inputs to
 run against the desktop oracle.
