@@ -79,6 +79,8 @@ import xyz.n631023.yutty.data.drive.DriveAuth
 import xyz.n631023.yutty.data.S3Draft
 import xyz.n631023.yutty.data.SyncOutcome
 import xyz.n631023.yutty.data.SyncState
+import xyz.n631023.yutty.data.WebDavDraft
+import xyz.n631023.yutty.core.WebDavAuthType
 import xyz.n631023.yutty.ui.common.SavedPasswordField
 
 /** A user-facing message for a sync outcome. */
@@ -125,6 +127,8 @@ class SyncViewModel(private val graph: AppGraph) : ViewModel() {
     val state = graph.sync.state
     private val _draft = MutableStateFlow<S3Draft?>(null)
     val draft = _draft.asStateFlow()
+    private val _webDav = MutableStateFlow(WebDavDraft())
+    val webDav = _webDav.asStateFlow()
 
     /** The store the form shows; the saved one until the user picks another. */
     private val _store = MutableStateFlow(graph.sync.state.value.provider ?: SyncProvider.S3)
@@ -149,6 +153,7 @@ class SyncViewModel(private val graph: AppGraph) : ViewModel() {
 
     init {
         viewModelScope.launch {
+            _webDav.value = graph.sync.webDavDraft()
             _draft.value = graph.sync.draft()
             driveHasPassword = graph.sync.driveHasPassword()
             graph.sync.state.value.provider?.let { _store.value = it }
@@ -214,9 +219,29 @@ class SyncViewModel(private val graph: AppGraph) : ViewModel() {
             graph.sync.save(d)
             // Show what is saved now: secrets become "saved", not "typed".
             _draft.value = graph.sync.draft()
+            _webDav.value = graph.sync.webDavDraft()
             generation++
             run(force = true)
         }
+    }
+
+    fun editWebDav(transform: (WebDavDraft) -> WebDavDraft) {
+        _webDav.value = transform(_webDav.value)
+    }
+
+    fun saveWebDavAndSync() = viewModelScope.launch {
+        try {
+            graph.sync.saveWebDav(_webDav.value)
+        } catch (e: Exception) {
+            _messages.tryEmit(e.syncMessage())
+            return@launch
+        }
+        // Show what is saved now; the master password is shared by every store.
+        _webDav.value = graph.sync.webDavDraft()
+        _draft.value = graph.sync.draft()
+        driveHasPassword = graph.sync.driveHasPassword()
+        generation++
+        run(force = true)
     }
 
     fun syncNow() = viewModelScope.launch { run(force = false) }
@@ -255,6 +280,7 @@ fun SyncScreen(
     val conflicts by graph.conflictCount.collectAsStateWithLifecycle()
     val draft by vm.draft.collectAsStateWithLifecycle()
     val store by vm.store.collectAsStateWithLifecycle()
+    val webDav by vm.webDav.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     val authLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { r ->
         vm.onAuthResult(r.data)
@@ -328,7 +354,11 @@ fun SyncScreen(
             }
 
             Text(stringResource(R.string.sync_store), style = MaterialTheme.typography.labelLarge)
-            val stores = listOf(SyncProvider.S3 to R.string.sync_store_s3, SyncProvider.GOOGLE_DRIVE to R.string.sync_store_drive)
+            val stores = listOf(
+                SyncProvider.S3 to R.string.sync_store_s3,
+                SyncProvider.GOOGLE_DRIVE to R.string.sync_store_drive,
+                SyncProvider.WEB_DAV to R.string.sync_store_webdav,
+            )
             SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
                 stores.forEachIndexed { i, (p, label) ->
                     SegmentedButton(
@@ -340,7 +370,16 @@ fun SyncScreen(
                     ) { Text(stringResource(label)) }
                 }
             }
-            if (store == SyncProvider.S3) {
+            if (store == SyncProvider.WEB_DAV) {
+                WebDavForm(
+                    w = webDav,
+                    hasMasterPassword = webDav.hasMasterPassword || d.hasMasterPassword || vm.driveHasPassword,
+                    generation = vm.generation,
+                    enabled = !state.running,
+                    edit = vm::editWebDav,
+                    onSave = { vm.saveWebDavAndSync() },
+                )
+            } else if (store == SyncProvider.S3) {
                 Field(R.string.sync_endpoint, d.endpoint, placeholder = R.string.sync_endpoint_hint, keyboard = KeyboardType.Uri,
                     supporting = if (d.endpoint.trim().startsWith("http://", ignoreCase = true)) R.string.sync_endpoint_cleartext else null,
                 ) { v -> vm.edit { it.copy(endpoint = v) } }
@@ -452,6 +491,59 @@ fun SyncScreen(
             },
             dismissButton = { TextButton(onClick = { confirmRemove = false }) { Text(stringResource(R.string.cancel)) } },
         )
+    }
+}
+
+@Composable
+private fun WebDavForm(
+    w: WebDavDraft,
+    hasMasterPassword: Boolean,
+    generation: Int,
+    enabled: Boolean,
+    edit: ((WebDavDraft) -> WebDavDraft) -> Unit,
+    onSave: () -> Unit,
+) {
+    Text(
+        stringResource(R.string.sync_webdav_hint),
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Field(
+        R.string.sync_endpoint,
+        w.endpoint,
+        placeholder = R.string.sync_webdav_endpoint_hint,
+        keyboard = KeyboardType.Uri,
+        supporting = if (w.endpoint.trim().startsWith("http://", ignoreCase = true)) R.string.sync_endpoint_cleartext else null,
+    ) { v -> edit { it.copy(endpoint = v) } }
+    Text(stringResource(R.string.sync_webdav_auth), style = MaterialTheme.typography.labelLarge)
+    val types = listOf(
+        WebDavAuthType.BASIC to R.string.sync_webdav_auth_basic,
+        WebDavAuthType.DIGEST to R.string.sync_webdav_auth_digest,
+        WebDavAuthType.TOKEN to R.string.sync_webdav_auth_token,
+    )
+    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+        types.forEachIndexed { i, (t, label) ->
+            SegmentedButton(
+                selected = w.authType == t,
+                onClick = { edit { it.copy(authType = t) } },
+                shape = SegmentedButtonDefaults.itemShape(i, types.size),
+                icon = {},
+            ) { Text(stringResource(label)) }
+        }
+    }
+    key(generation) {
+        if (w.authType == WebDavAuthType.TOKEN) {
+            SecretField(R.string.sync_webdav_token, w.newToken, w.hasToken) { f -> edit { it.copy(newToken = f(it.newToken)) } }
+        } else {
+            Field(R.string.sync_webdav_username, w.username, keyboard = KeyboardType.Email) { v -> edit { it.copy(username = v) } }
+            SecretField(R.string.sync_webdav_password, w.newPassword, w.hasPassword) { f -> edit { it.copy(newPassword = f(it.newPassword)) } }
+        }
+        SecretField(R.string.sync_master_password, w.newMasterPassword, hasMasterPassword) { f ->
+            edit { it.copy(newMasterPassword = f(it.newMasterPassword)) }
+        }
+    }
+    Button(onClick = onSave, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
+        Text(stringResource(R.string.sync_save_and_sync))
     }
 }
 

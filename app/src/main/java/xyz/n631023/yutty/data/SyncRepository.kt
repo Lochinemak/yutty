@@ -28,6 +28,7 @@ import xyz.n631023.yutty.core.SyncProvider
 import xyz.n631023.yutty.data.drive.DriveApi
 import xyz.n631023.yutty.data.drive.DriveAuth
 import xyz.n631023.yutty.core.FfiException
+import xyz.n631023.yutty.core.HttpHeader
 import xyz.n631023.yutty.core.HttpRequest
 import xyz.n631023.yutty.core.PasswordChange
 import xyz.n631023.yutty.core.PullResult
@@ -35,6 +36,9 @@ import xyz.n631023.yutty.core.S3Settings
 import xyz.n631023.yutty.core.S3SettingsInput
 import xyz.n631023.yutty.core.SyncStep
 import xyz.n631023.yutty.core.Vault
+import xyz.n631023.yutty.core.WebDavAuthType
+import xyz.n631023.yutty.core.WebDavSettings
+import xyz.n631023.yutty.core.WebDavSettingsInput
 
 /** What the sync screen and the host list show. */
 @Immutable
@@ -82,11 +86,25 @@ data class S3Draft(
     val hasMasterPassword: Boolean = false,
 )
 
+/** The WebDAV form. Secrets: `null` keeps the saved value, `""` clears it. */
+@Immutable
+data class WebDavDraft(
+    val endpoint: String = "",
+    val authType: WebDavAuthType = WebDavAuthType.BASIC,
+    val username: String = "",
+    val newPassword: String? = null,
+    val hasPassword: Boolean = false,
+    val newToken: String? = null,
+    val hasToken: Boolean = false,
+    val newMasterPassword: String? = null,
+    val hasMasterPassword: Boolean = false,
+)
+
 /**
- * Sync with S3 or Google Drive: pull, and with write-back on, upload this
- * device's changes. Rust judges every response and decides every step; for
- * S3 it also builds and signs the requests, so the secret key never reaches
- * the JVM after it is saved. For Drive this class sends the requests with a
+ * Sync with S3, Google Drive or WebDAV: pull, and with write-back on, upload
+ * this device's changes. Rust judges every response and decides every step;
+ * for S3 and WebDAV it also builds and signs the requests, so the secrets
+ * never reach the JVM after they are saved. For Drive this class sends the requests with a
  * token from Play services. The master password stays in Rust either way.
  * The loop follows docs/protocol/sync-cycle.md §3: download, merge, upload
  * where needed, then download again to verify.
@@ -157,6 +175,26 @@ class SyncRepository(
                 forcePathStyle = d.pathStyle,
                 secretAccessKey = change(d.newSecret),
                 sessionToken = change(d.newSessionToken),
+                masterPassword = change(d.newMasterPassword),
+            ),
+        )
+        publish(v)
+    }
+
+    suspend fun webDavDraft(): WebDavDraft = withContext(Dispatchers.IO) {
+        vault.await().webdavSettings()?.toDraft() ?: WebDavDraft()
+    }
+
+    /** Switches sync to WebDAV. Throws [FfiException.Sync] (`config`) for an unusable address. */
+    suspend fun saveWebDav(d: WebDavDraft) = withContext(Dispatchers.IO) {
+        val v = vault.await()
+        v.saveWebdavSettings(
+            WebDavSettingsInput(
+                endpoint = d.endpoint.trim(),
+                authType = d.authType,
+                username = d.username.trim(),
+                password = change(d.newPassword),
+                token = change(d.newToken),
                 masterPassword = change(d.newMasterPassword),
             ),
         )
@@ -254,37 +292,68 @@ class SyncRepository(
     private suspend fun cycle(v: Vault, forceFirst: Boolean, allowedDeletions: String?): SyncOutcome =
         when (v.syncStatus().provider) {
             SyncProvider.GOOGLE_DRIVE -> driveCycle(v, forceFirst, allowedDeletions)
-            else -> s3Cycle(v, forceFirst, allowedDeletions)
+            SyncProvider.WEB_DAV -> httpCycle(
+                forceFirst,
+                download = { force -> sendDav(v, v.webdavDownloadRequest(force)) },
+                step = { r -> v.webdavSyncStep(r.status.toUShort(), r.body, r.etag, deviceName, appVersion, allowedDeletions) },
+                upload = { req, body, _ -> v.webdavUploadResult(sendDav(v, req, body).status.toUShort()) },
+            )
+            else -> httpCycle(
+                forceFirst,
+                download = { force -> send(v.s3DownloadRequest(force)) },
+                step = { r -> v.s3SyncStep(r.status.toUShort(), r.body, r.etag, deviceName, appVersion, allowedDeletions) },
+                upload = { req, body, conditional ->
+                    val r = send(req, body)
+                    v.s3UploadResult(r.status.toUShort(), r.body, conditional)
+                },
+            )
         }
 
-    private suspend fun s3Cycle(v: Vault, forceFirst: Boolean, allowedDeletions: String?): SyncOutcome {
+    /** A cycle against a store Rust builds the requests for (S3, WebDAV). */
+    private suspend fun httpCycle(
+        forceFirst: Boolean,
+        download: (force: Boolean) -> HttpResponse,
+        step: (HttpResponse) -> SyncStep,
+        /** Sends the upload and hands the response to Rust; either way the next round reads the file again. */
+        upload: (HttpRequest, ByteArray, conditional: Boolean) -> Unit,
+    ): SyncOutcome {
         var force = forceFirst
         var uploads = 0
         repeat(MAX_ROUNDS) {
-            val (status, body, etag) = send(v.s3DownloadRequest(force))
+            val read = download(force)
             // Key derivation is CPU-bound.
-            val step = withContext(Dispatchers.Default) {
-                v.s3SyncStep(status.toUShort(), body, etag, deviceName, appVersion, allowedDeletions)
-            }
-            when (step) {
-                is SyncStep.Done -> return SyncOutcome.Done(step.result)
-                is SyncStep.ConfirmDeletions -> return SyncOutcome.NeedsConfirmation(DeletionConfirmation(step.items, step.token))
+            val next = withContext(Dispatchers.Default) { step(read) }
+            when (next) {
+                is SyncStep.Done -> return SyncOutcome.Done(next.result)
+                is SyncStep.ConfirmDeletions -> return SyncOutcome.NeedsConfirmation(DeletionConfirmation(next.items, next.token))
                 SyncStep.Refetch -> force = true
                 is SyncStep.Upload -> {
                     // The file about to be replaced (an upload is only ever
                     // built from a full download, never from a 304).
-                    keepBackup(body)
+                    keepBackup(read.body)
                     if (uploads > 0) delay(jitter(uploads))
                     uploads++
-                    val (putStatus, putBody, _) = send(step.request, step.body)
-                    v.s3UploadResult(putStatus.toUShort(), putBody, step.conditional)
+                    upload(next.request, next.body, next.conditional)
                     // Stored: read it back to verify. Retry: read what won.
                     force = true
                 }
-                is SyncStep.Put -> error("a Drive step in an S3 cycle")
+                is SyncStep.Put -> error("a Drive step in an HTTP cycle")
             }
         }
         throw NotConverged()
+    }
+
+    /**
+     * Sends a WebDAV request. A `401` carrying a Digest challenge is answered
+     * once (Rust computes the response and keeps the nonce for the next
+     * requests); a second `401` is the answer.
+     */
+    private fun sendDav(v: Vault, r: HttpRequest, upload: ByteArray? = null): HttpResponse {
+        val first = send(r, upload)
+        if (first.status != 401 || first.challenges.isEmpty()) return first
+        val auth = v.webdavAuthorize(r.method, r.url, first.challenges) ?: return first
+        val headers = r.headers.filterNot { it.name.equals("Authorization", ignoreCase = true) } + HttpHeader("Authorization", auth)
+        return send(r.copy(headers = headers), upload)
     }
 
     /** A file read from Drive, with what to pass to the vault. */
@@ -358,15 +427,22 @@ class SyncRepository(
         _state.update { it.copy(running = true) }
         try {
             withContext(Dispatchers.IO) {
-                if (v.syncStatus().provider == SyncProvider.GOOGLE_DRIVE) {
-                    val account = v.driveSettings()?.account ?: throw FfiException.Sync("config", "Google Drive is not set up")
-                    val read = DriveSession(account).read(null)
-                    val file = read.download as? DriveDownload.File
-                        ?: throw FfiException.Sync("noFile", "there is no vault in this Drive to use")
-                    withContext(Dispatchers.Default) { v.driveAdoptRemote(file.bytes, file.checksum) }
-                } else {
-                    val (status, body, etag) = send(v.s3DownloadRequest(true))
-                    withContext(Dispatchers.Default) { v.s3AdoptRemote(status.toUShort(), body, etag) }
+                when (v.syncStatus().provider) {
+                    SyncProvider.GOOGLE_DRIVE -> {
+                        val account = v.driveSettings()?.account ?: throw FfiException.Sync("config", "Google Drive is not set up")
+                        val read = DriveSession(account).read(null)
+                        val file = read.download as? DriveDownload.File
+                            ?: throw FfiException.Sync("noFile", "there is no vault in this Drive to use")
+                        withContext(Dispatchers.Default) { v.driveAdoptRemote(file.bytes, file.checksum) }
+                    }
+                    SyncProvider.WEB_DAV -> {
+                        val (status, body, etag) = sendDav(v, v.webdavDownloadRequest(true))
+                        withContext(Dispatchers.Default) { v.webdavAdoptRemote(status.toUShort(), body, etag) }
+                    }
+                    else -> {
+                        val (status, body, etag) = send(v.s3DownloadRequest(true))
+                        withContext(Dispatchers.Default) { v.s3AdoptRemote(status.toUShort(), body, etag) }
+                    }
                 }
             }
         } finally {
@@ -393,7 +469,14 @@ class SyncRepository(
         }.onFailure { Log.w(TAG, "could not keep a backup: ${it.javaClass.simpleName}") }
     }
 
-    private fun send(r: HttpRequest, upload: ByteArray? = null): Triple<Int, ByteArray, String?> {
+    /** A response as the sync engine needs it. */
+    private class HttpResponse(val status: Int, val body: ByteArray, val etag: String?, val challenges: List<String>) {
+        operator fun component1() = status
+        operator fun component2() = body
+        operator fun component3() = etag
+    }
+
+    private fun send(r: HttpRequest, upload: ByteArray? = null): HttpResponse {
         val c = URL(r.url).openConnection() as HttpURLConnection
         try {
             c.requestMethod = r.method
@@ -420,7 +503,10 @@ class SyncRepository(
                 }
                 out.toByteArray()
             } ?: ByteArray(0)
-            return Triple(status, body, c.getHeaderField("ETag"))
+            val challenges = c.headerFields.entries
+                .filter { (k, _) -> k != null && k.equals("WWW-Authenticate", ignoreCase = true) }
+                .flatMap { it.value }
+            return HttpResponse(status, body, c.getHeaderField("ETag"), challenges)
         } finally {
             c.disconnect()
         }
@@ -444,6 +530,15 @@ class SyncRepository(
             "" -> PasswordChange.Clear
             else -> PasswordChange.Set(v)
         }
+
+        fun WebDavSettings.toDraft() = WebDavDraft(
+            endpoint = endpoint,
+            authType = authType,
+            username = username,
+            hasPassword = hasPassword,
+            hasToken = hasToken,
+            hasMasterPassword = hasMasterPassword,
+        )
 
         fun S3Settings.toDraft() = S3Draft(
             endpoint = endpoint,

@@ -184,6 +184,9 @@ pub struct Vault {
     key: Zeroizing<Vec<u8>>,
     pub(crate) inner: Mutex<Replica>,
     revision: AtomicU64,
+    /// The WebDAV server's last Digest challenge. Never persisted: a nonce
+    /// is only good for a while, and the server sends a new one on `401`.
+    pub(crate) webdav_digest: Mutex<Option<yutty_vault::webdav::DigestChallenge>>,
 }
 
 /// What a connection needs from the vault, resolved in Rust.
@@ -214,7 +217,7 @@ impl Vault {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Replica::new(&install_id), true),
             Err(e) => return Err(FfiError::Io { detail: e.to_string() }),
         };
-        let v = Vault { path, key, inner: Mutex::new(replica), revision: AtomicU64::new(1) };
+        let v = Vault { path, key, inner: Mutex::new(replica), revision: AtomicU64::new(1), webdav_digest: Mutex::new(None) };
         if dirty {
             v.persist(&v.inner.lock().unwrap())?;
         }

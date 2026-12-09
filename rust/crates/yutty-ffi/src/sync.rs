@@ -1,10 +1,10 @@
-//! Sync with S3 (M3, M4) or Google Drive (M7). Settings, the master
+//! Sync with S3 (M3, M4), Google Drive (M7) or WebDAV. Settings, the master
 //! password and the last result live in the replica's device-local area,
 //! sealed with it; they never enter the shared state. Kotlin sends the
-//! requests and hands the responses back: for S3 Rust signs them, so the
-//! secret key stays here; for Drive Kotlin holds the OAuth token (Play
-//! services issues it) and Rust only sees the file. The master password
-//! stays here either way.
+//! requests and hands the responses back: for S3 and WebDAV Rust builds and
+//! signs them, so the secrets stay here; for Drive Kotlin holds the OAuth
+//! token (Play services issues it) and Rust only sees the file. The master
+//! password stays here either way.
 
 use std::collections::BTreeMap;
 
@@ -14,6 +14,7 @@ use yutty_vault::envelope::EnvelopeError;
 use yutty_vault::replica::new_device_id;
 use yutty_vault::s3::{self, Download, S3Config, S3Error, Upload};
 use yutty_vault::sync::{self, Deletion, Remote, Step, StepMeta, SyncError};
+use yutty_vault::webdav::{self, AuthType, WebDavConfig, WebDavError};
 use zeroize::Zeroizing;
 
 use crate::FfiError;
@@ -51,6 +52,54 @@ pub struct S3SettingsInput {
 pub enum SyncProvider {
     S3,
     GoogleDrive,
+    WebDav,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum WebDavAuthType {
+    Basic,
+    Digest,
+    Token,
+}
+
+impl From<AuthType> for WebDavAuthType {
+    fn from(a: AuthType) -> Self {
+        match a {
+            AuthType::Basic => Self::Basic,
+            AuthType::Digest => Self::Digest,
+            AuthType::Token => Self::Token,
+        }
+    }
+}
+
+impl From<WebDavAuthType> for AuthType {
+    fn from(a: WebDavAuthType) -> Self {
+        match a {
+            WebDavAuthType::Basic => Self::Basic,
+            WebDavAuthType::Digest => Self::Digest,
+            WebDavAuthType::Token => Self::Token,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct WebDavSettings {
+    pub endpoint: String,
+    pub auth_type: WebDavAuthType,
+    pub username: String,
+    pub has_password: bool,
+    pub has_token: bool,
+    pub has_master_password: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct WebDavSettingsInput {
+    pub endpoint: String,
+    pub auth_type: WebDavAuthType,
+    pub username: String,
+    pub password: PasswordChange,
+    pub token: PasswordChange,
+    pub master_password: PasswordChange,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -163,6 +212,14 @@ fn from_s3(e: S3Error) -> FfiError {
     }
 }
 
+fn from_webdav(e: WebDavError) -> FfiError {
+    match e {
+        WebDavError::Config(d) => sync_err("config", d),
+        WebDavError::Credentials(d) => sync_err("credentials", d),
+        WebDavError::Http(d) => sync_err("network", d),
+    }
+}
+
 fn from_sync(e: SyncError) -> FfiError {
     match e {
         SyncError::Envelope(EnvelopeError::Authentication) => sync_err("password", "wrong master password"),
@@ -199,9 +256,21 @@ fn config(sec: &Map<String, Value>) -> Option<S3Config> {
 fn provider(sec: &Map<String, Value>) -> Option<SyncProvider> {
     match sec.get("provider").and_then(Value::as_str) {
         Some("gdrive") => drive_account(sec).map(|_| SyncProvider::GoogleDrive),
+        Some("webdav") => webdav_config(sec).map(|_| SyncProvider::WebDav),
         Some("s3") | None => config(sec).map(|_| SyncProvider::S3),
         Some(_) => None,
     }
+}
+
+fn webdav_config(sec: &Map<String, Value>) -> Option<WebDavConfig> {
+    let c = sec.get("webdav")?.as_object()?;
+    Some(WebDavConfig {
+        endpoint: text(c, "endpoint").unwrap_or_default(),
+        auth_type: AuthType::parse(c.get("authType").and_then(Value::as_str)),
+        username: text(c, "username").unwrap_or_default(),
+        password: text(c, "password").unwrap_or_default(),
+        token: text(c, "token").unwrap_or_default(),
+    })
 }
 
 fn drive_account(sec: &Map<String, Value>) -> Option<String> {
@@ -214,6 +283,7 @@ fn require(sec: &Map<String, Value>, p: SyncProvider) -> Result<(), FfiError> {
         _ => Err(sync_err("config", match p {
             SyncProvider::S3 => "S3 is not set up",
             SyncProvider::GoogleDrive => "Google Drive is not set up",
+            SyncProvider::WebDav => "WebDAV is not set up",
         })),
     }
 }
@@ -399,7 +469,7 @@ impl Vault {
     ) -> Result<SyncStep, FfiError> {
         let download = s3::classify_download(status, body).map_err(from_s3);
         let etag = etag.filter(|e| !e.is_empty());
-        self.sync_step(SyncProvider::S3, download, etag, 0, device_name, app_version, allowed_deletions)
+        self.sync_step(SyncProvider::S3, download, etag, 0, 0, device_name, app_version, allowed_deletions)
     }
 
     /// Like [`Vault::s3_sync_step`], for what Kotlin read from Drive. Never
@@ -419,7 +489,7 @@ impl Vault {
                 (d, checksum.filter(|c| !c.is_empty()), others)
             }
         };
-        self.sync_step(SyncProvider::GoogleDrive, Ok(download), tag, others, device_name, app_version, allowed_deletions)
+        self.sync_step(SyncProvider::GoogleDrive, Ok(download), tag, others, 0, device_name, app_version, allowed_deletions)
     }
 
     /// The `md5Checksum` of the Drive file last read, when a metadata check
@@ -528,6 +598,169 @@ impl Vault {
     pub fn s3_adopt_remote(&self, status: u16, body: Vec<u8>, etag: Option<String>) -> Result<(), FfiError> {
         self.adopt(SyncProvider::S3, s3::classify_download(status, body).map_err(from_s3), etag)
     }
+
+    /// Shown even while another store is in use: switching back needs no
+    /// retyping.
+    pub fn webdav_settings(&self) -> Option<WebDavSettings> {
+        let r = self.inner.lock().unwrap();
+        let sec = section(&r.local);
+        let c = webdav_config(&sec)?;
+        Some(WebDavSettings {
+            endpoint: c.endpoint,
+            auth_type: c.auth_type.into(),
+            username: c.username,
+            has_password: !c.password.is_empty(),
+            has_token: !c.token.is_empty(),
+            has_master_password: text(&sec, "masterPassword").is_some(),
+        })
+    }
+
+    /// Switches sync to WebDAV. Refuses an address that cannot work. Any
+    /// change forgets what was cached about the remote file.
+    pub fn save_webdav_settings(&self, input: WebDavSettingsInput) -> Result<(), FfiError> {
+        let changed = self.update(|r| {
+            let mut sec = section(&r.local);
+            let old = sec.get("webdav").and_then(Value::as_object).cloned().unwrap_or_default();
+            let secret = |change: PasswordChange, key: &str| match change {
+                PasswordChange::Keep => old.get(key).cloned(),
+                PasswordChange::Set { value } => Some(json!(value)),
+                PasswordChange::Clear => None,
+            };
+            let mut c = Map::new();
+            c.insert("endpoint".into(), json!(input.endpoint.trim()));
+            c.insert("authType".into(), json!(AuthType::from(input.auth_type).as_str()));
+            c.insert("username".into(), json!(input.username.trim()));
+            if let Some(v) = secret(input.password, "password") {
+                c.insert("password".into(), v);
+            }
+            if let Some(v) = secret(input.token, "token") {
+                c.insert("token".into(), v);
+            }
+            sec.insert("webdav".into(), Value::Object(c.clone()));
+            let config = webdav_config(&sec).expect("just saved");
+            webdav::file_url(&config).map_err(from_webdav)?;
+            if c != old {
+                // Another server: whether it honors If-Match is unknown again.
+                sec.remove("webdavIfMatch");
+                sec.remove("webdavRefused");
+            }
+            let mut changed = c != old || provider(&sec) != Some(SyncProvider::WebDav);
+            changed |= set_master_password(&mut sec, input.master_password);
+            // The other stores' settings stay saved for switching back.
+            sec.insert("provider".into(), json!("webdav"));
+            if changed {
+                forget_remote(&mut sec);
+            }
+            r.local.insert(LOCAL_KEY.into(), Value::Object(sec));
+            Ok(c != old)
+        })?;
+        if changed {
+            *self.webdav_digest.lock().unwrap() = None;
+        }
+        Ok(())
+    }
+
+    /// The `GET` for the sync file, conditional on the last `ETag` unless
+    /// `force`.
+    pub fn webdav_download_request(&self, force: bool) -> Result<HttpRequest, FfiError> {
+        let (c, etag) = {
+            let r = self.inner.lock().unwrap();
+            let sec = section(&r.local);
+            require(&sec, SyncProvider::WebDav)?;
+            let c = webdav_config(&sec).ok_or_else(|| sync_err("config", "WebDAV is not set up"))?;
+            let etag = if force || remote_vector(&sec).is_none() {
+                None
+            } else {
+                sec.get("remote").and_then(|r| r.get("etag")).and_then(Value::as_str).map(String::from)
+            };
+            (c, etag)
+        };
+        let req = webdav::download_request(&c, self.webdav_digest.lock().unwrap().as_mut(), etag.as_deref()).map_err(from_webdav)?;
+        Ok(dav_http(req))
+    }
+
+    /// The server answered `401` with these `WWW-Authenticate` values: the
+    /// `Authorization` to send `method` to `url` again with, or `None` when
+    /// there is nothing better to try (not Digest, or no Digest challenge
+    /// Yutty can answer). Send it once; a second `401` is final.
+    pub fn webdav_authorize(&self, method: String, url: String, challenges: Vec<String>) -> Result<Option<String>, FfiError> {
+        let c = {
+            let r = self.inner.lock().unwrap();
+            let sec = section(&r.local);
+            require(&sec, SyncProvider::WebDav)?;
+            webdav_config(&sec).ok_or_else(|| sync_err("config", "WebDAV is not set up"))?
+        };
+        if c.auth_type != AuthType::Digest {
+            return Ok(None);
+        }
+        let Some(mut ch) = webdav::parse_digest(&challenges) else { return Ok(None) };
+        let header = webdav::digest(&mut ch, &c.username, &c.password, &method, &url, &webdav::new_cnonce());
+        *self.webdav_digest.lock().unwrap() = Some(ch);
+        Ok(Some(header))
+    }
+
+    /// Like [`Vault::s3_sync_step`], for the response to
+    /// [`Vault::webdav_download_request`]. Never creates the file.
+    pub fn webdav_sync_step(
+        &self,
+        status: u16,
+        body: Vec<u8>,
+        etag: Option<String>,
+        device_name: Option<String>,
+        app_version: String,
+        allowed_deletions: Option<String>,
+    ) -> Result<SyncStep, FfiError> {
+        let pad_to = if (200..300).contains(&status) { body.len() } else { 0 };
+        let download = webdav::classify_download(status, body).map_err(from_webdav);
+        let etag = etag.filter(|e| !e.is_empty());
+        self.sync_step(SyncProvider::WebDav, download, etag, 0, pad_to, device_name, app_version, allowed_deletions)
+    }
+
+    /// Reads the response to the `PUT` of a [`SyncStep::Upload`]. After
+    /// `Stored`, download again (forced) to verify; after `Retry`, run the
+    /// next round.
+    pub fn webdav_upload_result(&self, status: u16) -> Result<UploadOutcome, FfiError> {
+        let now = now_ms();
+        let outcome = webdav::classify_upload(status).map_err(from_webdav).and_then(|u| match u {
+            webdav::Upload::Gone => Err(sync_err("noFile", "the sync file was deleted while uploading")),
+            u => Ok(u),
+        });
+        self.update(|r| {
+            let mut sec = section(&r.local);
+            match &outcome {
+                Ok(webdav::Upload::Stored) => {
+                    sec.insert("uploaded".into(), json!(true));
+                    sec.remove("webdavRefused");
+                }
+                Ok(webdav::Upload::Conflict) if status == 412 => {
+                    // The same precondition refused twice, with the file
+                    // unchanged in between (same ETag read again): the server
+                    // cannot evaluate it. Go on without; the verification
+                    // download still catches a concurrent writer.
+                    let sent = sec.get("webdavSent").cloned();
+                    if sent.is_some() && sec.get("webdavRefused") == sent.as_ref() {
+                        sec.insert("webdavIfMatch".into(), json!(false));
+                        sec.remove("webdavRefused");
+                    } else if let Some(s) = sent {
+                        sec.insert("webdavRefused".into(), s);
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => record(&mut sec, now, Err(e)),
+            }
+            r.local.insert(LOCAL_KEY.into(), Value::Object(sec));
+            Ok(())
+        })?;
+        outcome.map(|u| match u {
+            webdav::Upload::Stored => UploadOutcome::Stored,
+            _ => UploadOutcome::Retry,
+        })
+    }
+
+    /// [`Vault::s3_adopt_remote`] for WebDAV.
+    pub fn webdav_adopt_remote(&self, status: u16, body: Vec<u8>, etag: Option<String>) -> Result<(), FfiError> {
+        self.adopt(SyncProvider::WebDav, webdav::classify_download(status, body).map_err(from_webdav), etag)
+    }
 }
 
 impl Vault {
@@ -557,8 +790,9 @@ impl Vault {
         })
     }
 
-    /// One round of a cycle for either store. `tag` is the file's ETag or
-    /// checksum; `others` the number of further files with the same name.
+    /// One round of a cycle for any store. `tag` is the file's ETag or
+    /// checksum; `others` the number of further files with the same name;
+    /// `pad_to` the length of the file read (WebDAV pads its upload to it).
     #[allow(clippy::too_many_arguments)]
     fn sync_step(
         &self,
@@ -566,6 +800,7 @@ impl Vault {
         download: Result<Download, FfiError>,
         tag: Option<String>,
         others: u32,
+        pad_to: usize,
         device_name: Option<String>,
         app_version: String,
         allowed_deletions: Option<String>,
@@ -639,6 +874,28 @@ impl Vault {
                                 let if_match = if sec.get("ifMatch").and_then(Value::as_bool) == Some(false) { None } else { tag.clone() };
                                 let req = s3::upload_request(&c, now / 1000, bytes, if_match.as_deref()).map_err(from_s3)?;
                                 SyncStep::Upload { request: http(req), body: bytes.clone(), conditional: if_match.is_some() }
+                            }
+                            SyncProvider::WebDav => {
+                                let c = webdav_config(&sec).ok_or_else(|| sync_err("config", "WebDAV is not set up"))?;
+                                // Never unconditional unless the server proved it
+                                // cannot evaluate If-Match: `*` at least keeps a
+                                // deleted file from being created again.
+                                let if_match = if sec.get("webdavIfMatch").and_then(Value::as_bool) == Some(false) {
+                                    None
+                                } else {
+                                    Some(webdav::if_match_for(tag.as_deref()))
+                                };
+                                match &if_match {
+                                    Some(m) => sec.insert("webdavSent".into(), json!(m)),
+                                    None => sec.remove("webdavSent"),
+                                };
+                                let req = webdav::upload_request(&c, self.webdav_digest.lock().unwrap().as_mut(), if_match.as_deref())
+                                    .map_err(from_webdav)?;
+                                SyncStep::Upload {
+                                    request: dav_http(req),
+                                    body: webdav::pad(bytes.clone(), pad_to),
+                                    conditional: if_match.is_some(),
+                                }
                             }
                         },
                     })
@@ -741,6 +998,14 @@ fn drive_message(status: u16, body: &[u8]) -> String {
 
 fn record_of(d: &Deletion) -> DeletionRecord {
     DeletionRecord { collection: d.collection.clone(), id: d.id.clone(), label: d.label.clone() }
+}
+
+fn dav_http(req: webdav::Request) -> HttpRequest {
+    HttpRequest {
+        method: req.method,
+        url: req.url,
+        headers: req.headers.into_iter().map(|(name, value)| HttpHeader { name, value }).collect(),
+    }
 }
 
 fn http(req: s3::SignedRequest) -> HttpRequest {
@@ -1036,6 +1301,119 @@ mod tests {
         v.drive_adopt_remote(desk_file(&other, 0), Some("m9".into())).unwrap();
         assert_eq!(v.drive_known_checksum().as_deref(), Some("m9"));
         assert_eq!(v.hosts().len(), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    fn dav_input(auth: WebDavAuthType, pw: PasswordChange) -> WebDavSettingsInput {
+        WebDavSettingsInput {
+            endpoint: " dav.example.com/remote.php/dav/files/me/ ".into(),
+            auth_type: auth,
+            username: " me ".into(),
+            password: PasswordChange::Set { value: "pässwörd".into() },
+            token: PasswordChange::Keep,
+            master_password: pw,
+        }
+    }
+
+    fn dav(v: &Vault, status: u16, body: Vec<u8>, etag: Option<&str>) -> Result<SyncStep, FfiError> {
+        v.webdav_sync_step(status, body, etag.map(Into::into), Some("Phone".into()), "Yutty test".into(), None)
+    }
+
+    #[test]
+    fn webdav_settings_and_digest() {
+        let dir = tempdir();
+        let v = open(&dir);
+        let mut bad = dav_input(WebDavAuthType::Basic, PasswordChange::Set { value: "master".into() });
+        bad.endpoint = "https://me:pw@dav.example.com/".into();
+        assert!(matches!(v.save_webdav_settings(bad), Err(FfiError::Sync { reason, .. }) if reason == "config"));
+        assert!(v.webdav_settings().is_none());
+
+        v.save_webdav_settings(dav_input(WebDavAuthType::Digest, PasswordChange::Set { value: "master".into() })).unwrap();
+        let st = v.sync_status();
+        assert_eq!((st.provider, st.configured), (Some(SyncProvider::WebDav), true));
+        let s = v.webdav_settings().unwrap();
+        assert_eq!((s.username.as_str(), s.auth_type, s.has_password, s.has_token), ("me", WebDavAuthType::Digest, true, false));
+        // Digest: the first request goes without; the 401's challenge is answered.
+        let req = v.webdav_download_request(false).unwrap();
+        assert_eq!(req.url, "https://dav.example.com/remote.php/dav/files/me/netcatty-vault.json");
+        assert!(header(&req, "Authorization").is_none());
+        assert_eq!(v.webdav_authorize("GET".into(), req.url.clone(), vec!["Basic realm=\"x\"".into()]).unwrap(), None);
+        let challenge = vec!["Digest realm=\"dav\", nonce=\"n1\", qop=\"auth\"".to_string()];
+        let auth = v.webdav_authorize("GET".into(), req.url.clone(), challenge.clone()).unwrap().unwrap();
+        assert!(auth.starts_with("Digest username=\"me\"") && auth.contains("nc=00000001") && auth.contains("uri=\"/remote.php/dav/files/me/netcatty-vault.json\""));
+        // Later requests answer the same challenge with the next count.
+        let req = v.webdav_download_request(false).unwrap();
+        assert!(header(&req, "Authorization").unwrap().contains("nc=00000002"));
+        // Changing the server forgets the challenge; Basic needs none.
+        v.save_webdav_settings(dav_input(WebDavAuthType::Basic, PasswordChange::Keep)).unwrap();
+        assert_eq!(header(&v.webdav_download_request(false).unwrap(), "Authorization"), Some("Basic bWU6cMOkc3N3w7ZyZA=="));
+        assert_eq!(v.webdav_authorize("GET".into(), req.url, challenge).unwrap(), None);
+        // Other stores refuse WebDAV calls and the other way round.
+        assert!(v.s3_download_request(false).is_err());
+        v.save_s3_settings(input(PasswordChange::Keep)).unwrap();
+        assert!(v.webdav_download_request(false).is_err());
+        assert!(v.webdav_settings().is_some());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn webdav_write_back_round_trip() {
+        let dir = tempdir();
+        let v = open(&dir);
+        v.save_webdav_settings(dav_input(WebDavAuthType::Basic, PasswordChange::Set { value: "master".into() })).unwrap();
+        let desk = apply_batch(&State::default(), "desk", 1, &[host("d1", "Desk")]).unwrap();
+        // The desktop's in-place fallback may have left the file padded.
+        let mut store = desk_file(&desk, 0);
+        store.extend_from_slice(&[b' '; 3000]);
+
+        // Read-only first: merges, the ETag is used for 304s.
+        assert!(matches!(dav(&v, 200, store.clone(), Some("\"e1\"")).unwrap(), SyncStep::Done { result: PullResult::Merged { changed: true } }));
+        assert_eq!(header(&v.webdav_download_request(false).unwrap(), "If-None-Match"), Some("\"e1\""));
+        assert!(matches!(dav(&v, 304, vec![], None).unwrap(), SyncStep::Done { result: PullResult::Unchanged }));
+        assert!(matches!(dav(&v, 401, b"<html/>".to_vec(), None), Err(FfiError::Sync { reason, .. }) if reason == "credentials"));
+
+        v.set_sync_upload(true).unwrap();
+        v.delete_host("d1".into()).unwrap();
+        assert!(matches!(dav(&v, 304, vec![], None).unwrap(), SyncStep::Refetch));
+        let SyncStep::Upload { request, body, conditional } = dav(&v, 200, store.clone(), Some("\"e1\"")).unwrap() else { panic!() };
+        assert!(conditional && request.method == "PUT");
+        assert_eq!(header(&request, "If-Match"), Some("\"e1\""));
+        assert_eq!(header(&request, "Content-Type"), Some("application/octet-stream"));
+        // Padded to the old length, so a non-truncating server leaves no tail.
+        assert_eq!(body.len(), store.len());
+        assert!(body.ends_with(b"   "));
+        // Refused although the file did not change, twice: the server cannot
+        // evaluate If-Match, so the next upload goes without.
+        assert_eq!(v.webdav_upload_result(412).unwrap(), UploadOutcome::Retry);
+        let SyncStep::Upload { request, .. } = dav(&v, 200, store.clone(), Some("\"e1\"")).unwrap() else { panic!() };
+        assert_eq!(header(&request, "If-Match"), Some("\"e1\""));
+        assert_eq!(v.webdav_upload_result(412).unwrap(), UploadOutcome::Retry);
+        let SyncStep::Upload { request, body, conditional } = dav(&v, 200, store.clone(), Some("\"e1\"")).unwrap() else { panic!() };
+        assert!(!conditional && header(&request, "If-Match").is_none());
+        assert_eq!(v.webdav_upload_result(204).unwrap(), UploadOutcome::Stored);
+        store = body;
+        // Verification reads it again; a 304 is not trusted after an upload.
+        assert!(matches!(dav(&v, 304, vec![], None).unwrap(), SyncStep::Refetch));
+        assert!(matches!(dav(&v, 200, store.clone(), Some("\"e2\"")).unwrap(), SyncStep::Done { result: PullResult::Uploaded }));
+        let Remote::V2 { state, meta } = open_remote(Some(&store), "master").unwrap() else { panic!() };
+        assert_eq!(meta.version, 2);
+        assert!(yutty_vault::crdt::materialize_payload(&state, 0).unwrap()["hosts"].as_array().unwrap().is_empty());
+
+        // New settings: If-Match is tried again. A weak ETag cannot be
+        // matched, so `*` stands in: replace only an existing file.
+        v.save_webdav_settings(WebDavSettingsInput { endpoint: "https://other.example/dav".into(), ..dav_input(WebDavAuthType::Basic, PasswordChange::Keep) }).unwrap();
+        dav(&v, 200, store.clone(), Some("W/\"e2\"")).unwrap();
+        v.apply(|_| Ok(vec![host("p1", "Phone")])).unwrap();
+        let SyncStep::Upload { request, .. } = dav(&v, 200, store.clone(), Some("W/\"e2\"")).unwrap() else { panic!() };
+        assert_eq!(header(&request, "If-Match"), Some("*"));
+        // A legitimate 412 (another device wrote) does not turn If-Match off.
+        assert_eq!(v.webdav_upload_result(412).unwrap(), UploadOutcome::Retry);
+        let desk2 = apply_batch(&state, "desk", 2, &[host("d2", "Desk 2")]).unwrap();
+        let SyncStep::Upload { request, .. } = dav(&v, 200, desk_file(&desk2, 1), Some("\"e3\"")).unwrap() else { panic!() };
+        assert_eq!(header(&request, "If-Match"), Some("\"e3\""));
+        // The folder or file vanished meanwhile: stop, never create it.
+        assert!(matches!(v.webdav_upload_result(409), Err(FfiError::Sync { reason, .. }) if reason == "noFile"));
+        assert!(matches!(dav(&v, 404, vec![], None).unwrap(), SyncStep::Done { result: PullResult::NoFile }));
         std::fs::remove_dir_all(dir).ok();
     }
 

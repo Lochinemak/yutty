@@ -146,7 +146,7 @@
     <string name="term_flood">Flood</string>
     <string name="term_clear">Clear</string>
     <string name="sync_title">Sync</string>
-    <string name="sync_intro">Yutty reads the vault the desktop keeps on S3 or Google Drive and merges it into this device. With upload on, changes made here are written back to the same file. Use the same store and master password as on the desktop.</string>
+    <string name="sync_intro">Yutty reads the vault the desktop keeps on S3, Google Drive or WebDAV and merges it into this device. With upload on, changes made here are written back to the same file. Use the same store and master password as on the desktop.</string>
     <string name="sync_settings_row">Sync with the desktop</string>
     <string name="sync_endpoint">Endpoint</string>
     <string name="sync_endpoint_hint">Leave empty for AWS</string>
@@ -292,6 +292,16 @@
     <string name="sync_store">Store</string>
     <string name="sync_store_s3">S3</string>
     <string name="sync_store_drive">Google Drive</string>
+    <string name="sync_store_webdav">WebDAV</string>
+    <string name="sync_webdav_hint">The folder address set in the desktop\'s WebDAV sync. The vault is the file netcatty-vault.json in it.</string>
+    <string name="sync_webdav_endpoint_hint">https://dav.example.com/dav/</string>
+    <string name="sync_webdav_auth">Authentication</string>
+    <string name="sync_webdav_auth_basic">Basic</string>
+    <string name="sync_webdav_auth_digest">Digest</string>
+    <string name="sync_webdav_auth_token">Token</string>
+    <string name="sync_webdav_username">User name</string>
+    <string name="sync_webdav_password">Password</string>
+    <string name="sync_webdav_token">Token</string>
     <string name="sync_drive_hint">The vault the desktop keeps in Google Drive\'s hidden app folder. Sign in with the Google account you chose on the desktop.</string>
     <string name="sync_drive_account">Signed in as %1$s</string>
     <string name="sync_drive_connect">Sign in with Google and sync</string>

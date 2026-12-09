@@ -143,7 +143,7 @@
     <string name="term_flood">洪泛输出</string>
     <string name="term_clear">清屏</string>
     <string name="sync_title">同步</string>
-    <string name="sync_intro">Yutty 读取桌面端存在 S3 或 Google Drive 上的保险库，并合并到本机。打开上传后，在这里做的修改会写回同一个文件。请使用与桌面端相同的存储和主密码。</string>
+    <string name="sync_intro">Yutty 读取桌面端存在 S3、Google Drive 或 WebDAV 上的保险库，并合并到本机。打开上传后，在这里做的修改会写回同一个文件。请使用与桌面端相同的存储和主密码。</string>
     <string name="sync_settings_row">与桌面端同步</string>
     <string name="sync_endpoint">服务地址</string>
     <string name="sync_endpoint_hint">使用 AWS 时留空</string>
@@ -284,6 +284,16 @@
     <string name="sync_store">存储</string>
     <string name="sync_store_s3">S3</string>
     <string name="sync_store_drive">Google Drive</string>
+    <string name="sync_store_webdav">WebDAV</string>
+    <string name="sync_webdav_hint">填写桌面端 WebDAV 同步里设置的文件夹地址，保险库是其中的 netcatty-vault.json 文件。</string>
+    <string name="sync_webdav_endpoint_hint">https://dav.example.com/dav/</string>
+    <string name="sync_webdav_auth">认证方式</string>
+    <string name="sync_webdav_auth_basic">Basic</string>
+    <string name="sync_webdav_auth_digest">Digest</string>
+    <string name="sync_webdav_auth_token">令牌</string>
+    <string name="sync_webdav_username">用户名</string>
+    <string name="sync_webdav_password">密码</string>
+    <string name="sync_webdav_token">令牌</string>
     <string name="sync_drive_hint">桌面端存在 Google Drive 隐藏应用文件夹里的保险库。请用桌面端选择的 Google 账号登录。</string>
     <string name="sync_drive_account">已登录：%1$s</string>
     <string name="sync_drive_connect">用 Google 登录并同步</string>

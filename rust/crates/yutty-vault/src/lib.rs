@@ -11,3 +11,4 @@ pub mod resolve;
 pub mod s3;
 pub mod snippets;
 pub mod sync;
+pub mod webdav;
