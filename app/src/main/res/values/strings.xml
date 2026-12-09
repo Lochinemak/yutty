@@ -339,4 +339,6 @@
     <string name="lock_prompt">Unlock Yutty</string>
     <string name="lock_title">Yutty is locked</string>
     <string name="lock_unlock">Unlock</string>
+    <string name="paste">Paste</string>
+    <string name="terminal_theme">Terminal theme</string>
 </resources>

@@ -11,9 +11,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
+const val DEFAULT_FONT_SP = 13f
+
 @Immutable
 data class TerminalPrefs(
-    val fontSizeSp: Float = 12f,
+    val fontSizeSp: Float = DEFAULT_FONT_SP,
+    /** A [xyz.n631023.yutty.ui.theme.TerminalThemes] id. */
+    val themeId: String = "yutty-night",
     val keepaliveSecs: Int = 30,
     val keepaliveMax: Int = 10,
     val term: String = "xterm-256color",
@@ -30,7 +34,8 @@ class AppSettings(context: Context, scope: CoroutineScope) {
         scope.launch(Dispatchers.IO) {
             prefs = app.getSharedPreferences("settings", Context.MODE_PRIVATE)
             _terminal.value = TerminalPrefs(
-                fontSizeSp = prefs.getFloat("fontSize", 12f),
+                fontSizeSp = prefs.getFloat("fontSize", DEFAULT_FONT_SP),
+                themeId = prefs.getString("terminalTheme", null) ?: "yutty-night",
                 keepaliveSecs = prefs.getInt("keepaliveSecs", 30),
                 keepaliveMax = prefs.getInt("keepaliveMax", 10),
             )
@@ -51,6 +56,7 @@ class AppSettings(context: Context, scope: CoroutineScope) {
         if (::prefs.isInitialized) {
             prefs.edit {
                 putFloat("fontSize", next.fontSizeSp)
+                putString("terminalTheme", next.themeId)
                 putInt("keepaliveSecs", next.keepaliveSecs)
                 putInt("keepaliveMax", next.keepaliveMax)
             }

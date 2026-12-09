@@ -1,5 +1,8 @@
 package xyz.n631023.yutty.session
 
+import androidx.compose.ui.graphics.toArgb
+import xyz.n631023.yutty.ui.theme.terminalTheme
+import xyz.n631023.yutty.ui.theme.TerminalTheme
 import android.os.Looper
 import android.util.Log
 import androidx.compose.runtime.Immutable
@@ -108,11 +111,39 @@ class TerminalSession(
         looper = Looper.getMainLooper(),
         initialRows = 24,
         initialCols = 80,
-        defaultForeground = Color(0xFFE6E6E6),
-        defaultBackground = Color(0xFF0E0F12),
+        defaultForeground = terminalTheme(prefs.themeId).foreground,
+        defaultBackground = terminalTheme(prefs.themeId).background,
         onKeyboardInput = { bytes -> ssh?.write(codec.encodeInput(bytes)) },
         onResize = { d -> size.value = d.columns to d.rows },
-    )
+    ).also { applyTheme(terminalTheme(prefs.themeId), it) }
+
+    @Volatile private var themeId = prefs.themeId
+
+    /** Recolours the screen, scrollback included; programs' own colours stay. */
+    fun setTheme(theme: TerminalTheme) {
+        if (theme.id == themeId) return
+        themeId = theme.id
+        applyTheme(theme, emulator)
+    }
+
+    private fun applyTheme(theme: TerminalTheme, emulator: TerminalEmulator) {
+        emulator.applyColorScheme(theme.ansiArgb, theme.foreground.toArgb(), theme.background.toArgb())
+    }
+
+    /**
+     * Pastes [text] as terminals do: line breaks become CR, and the whole of
+     * it is bracketed when the program asked for that, so a shell does not
+     * run pasted lines one by one. A stray end marker inside cannot end the
+     * bracket early.
+     */
+    fun paste(text: String) {
+        if (text.isEmpty()) return
+        var body = text.replace("\r\n", "\r").replace('\n', '\r')
+        if (paste.on) body = "\u001b[200~" + body.replace("\u001b[201~", "") + "\u001b[201~"
+        scope.launch {
+            snippetLock.withLock { ssh?.write(codec.encodeText(body)) }
+        }
+    }
 
     @OptIn(FlowPreview::class)
     fun start() {

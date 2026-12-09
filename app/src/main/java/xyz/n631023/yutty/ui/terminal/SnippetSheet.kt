@@ -1,5 +1,6 @@
 package xyz.n631023.yutty.ui.terminal
 
+import xyz.n631023.yutty.ui.theme.MonoFamily
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -113,7 +114,7 @@ private fun SnippetRow(s: SnippetRecord, modifier: Modifier, onClick: () -> Unit
         }
         Text(
             if (s.script) stringResource(R.string.snippets_script) else s.command.trim(),
-            style = MaterialTheme.typography.bodySmall.copy(fontFamily = if (s.script) FontFamily.Default else FontFamily.Monospace),
+            style = MaterialTheme.typography.bodySmall.copy(fontFamily = if (s.script) FontFamily.Default else MonoFamily),
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,

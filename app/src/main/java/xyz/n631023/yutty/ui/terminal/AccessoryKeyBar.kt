@@ -1,5 +1,14 @@
 package xyz.n631023.yutty.ui.terminal
 
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.Box
+import androidx.compose.material3.Icon
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.stringResource
+import xyz.n631023.yutty.R
+import xyz.n631023.yutty.ui.files.FileIcons
+import xyz.n631023.yutty.ui.theme.TerminalTheme
+import xyz.n631023.yutty.ui.theme.MonoFamily
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -22,7 +31,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.connectbot.terminal.ModifierManager
@@ -88,23 +96,38 @@ private val keys: List<AccessoryKey> = listOf(
  * so arrows honour application-cursor mode (vim, less, …).
  */
 @Composable
-fun AccessoryKeyBar(emulator: TerminalEmulator, modifiers: StickyModifiers, modifier: Modifier = Modifier) {
+fun AccessoryKeyBar(
+    emulator: TerminalEmulator,
+    modifiers: StickyModifiers,
+    theme: TerminalTheme,
+    onSnippets: () -> Unit,
+    onPaste: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val haptics = LocalHapticFeedback.current
-    Surface(color = MaterialTheme.colorScheme.surfaceContainer, modifier = modifier.fillMaxWidth()) {
+    Surface(color = theme.chrome, contentColor = theme.foreground, modifier = modifier.fillMaxWidth()) {
         Row(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 8.dp, vertical = 6.dp),
+                .padding(horizontal = 6.dp, vertical = 5.dp),
         ) {
+            IconCap(FileIcons.Snippet, stringResource(R.string.snippets_title), theme) {
+                haptics.performHapticFeedback(HapticFeedbackType.KeyboardTap)
+                onSnippets()
+            }
+            IconCap(FileIcons.Paste, stringResource(R.string.paste), theme) {
+                haptics.performHapticFeedback(HapticFeedbackType.KeyboardTap)
+                onPaste()
+            }
             keys.forEach { key ->
                 val armed = when (key) {
                     AccessoryKey.Ctrl -> modifiers.ctrl
                     AccessoryKey.Alt -> modifiers.alt
                     else -> false
                 }
-                KeyCap(key.label, armed) {
+                KeyCap(key.label, armed, theme) {
                     haptics.performHapticFeedback(HapticFeedbackType.KeyboardTap)
                     when (key) {
                         AccessoryKey.Ctrl -> modifiers.ctrl = !modifiers.ctrl
@@ -125,24 +148,33 @@ fun AccessoryKeyBar(emulator: TerminalEmulator, modifiers: StickyModifiers, modi
 }
 
 @Composable
-private fun KeyCap(label: String, armed: Boolean, onClick: () -> Unit) {
-    val bg by animateColorAsState(
-        if (armed) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest,
-        label = "keycap",
-    )
-    val fg = if (armed) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
+private fun KeyCap(label: String, armed: Boolean, theme: TerminalTheme, onClick: () -> Unit) {
+    val bg by animateColorAsState(if (armed) theme.accent else theme.cap, label = "keycap")
+    val fg = if (armed) theme.background else theme.foreground
     Surface(
         onClick = onClick,
         color = bg,
         contentColor = fg,
         shape = RoundedCornerShape(8.dp),
-        modifier = Modifier.height(36.dp).defaultMinSize(minWidth = 44.dp),
+        modifier = Modifier.height(38.dp).defaultMinSize(minWidth = 40.dp),
     ) {
-        Text(
-            label,
-            fontFamily = FontFamily.Monospace,
-            fontSize = 14.sp,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-        )
+        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 10.dp)) {
+            Text(label, fontFamily = MonoFamily, fontSize = 14.sp)
+        }
+    }
+}
+
+@Composable
+private fun IconCap(icon: ImageVector, label: String, theme: TerminalTheme, onClick: () -> Unit) {
+    Surface(
+        onClick = onClick,
+        color = theme.cap,
+        contentColor = theme.accent,
+        shape = RoundedCornerShape(8.dp),
+        modifier = Modifier.size(width = 44.dp, height = 38.dp),
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(icon, contentDescription = label, modifier = Modifier.size(20.dp))
+        }
     }
 }

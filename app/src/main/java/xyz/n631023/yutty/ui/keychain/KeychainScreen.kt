@@ -1,5 +1,6 @@
 package xyz.n631023.yutty.ui.keychain
 
+import xyz.n631023.yutty.ui.theme.MonoFamily
 import android.content.ClipData
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -64,7 +65,6 @@ import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
@@ -193,7 +193,7 @@ fun KeychainScreen(
                     Text(
                         it,
                         style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace,
+                        fontFamily = MonoFamily,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp),
                     )
@@ -313,7 +313,7 @@ private fun KeyRow(k: KeySummary, onClick: () -> Unit, modifier: Modifier = Modi
             Column {
                 Text(
                     listOfNotNull(k.typeText.ifBlank { null }, k.fingerprint?.removePrefix("SHA256:")?.take(16)).joinToString(" · "),
-                    fontFamily = FontFamily.Monospace,
+                    fontFamily = MonoFamily,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )

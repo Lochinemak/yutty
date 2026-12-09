@@ -1,5 +1,6 @@
 package xyz.n631023.yutty.ui.terminal
 
+import xyz.n631023.yutty.ui.theme.MonoFamily
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -50,10 +51,10 @@ private fun HostKeyDialog(p: PendingPrompt.HostKey) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(stringResource(if (changed) R.string.hostkey_changed_body else R.string.hostkey_new_body, where))
                 Text(p.prompt.algorithm, style = MaterialTheme.typography.labelMedium)
-                Text(p.prompt.fingerprint, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                Text(p.prompt.fingerprint, fontFamily = MonoFamily, style = MaterialTheme.typography.bodySmall)
                 p.prompt.previousFingerprint?.let {
                     Text(stringResource(R.string.hostkey_previous), style = MaterialTheme.typography.labelMedium)
-                    Text(it, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                    Text(it, fontFamily = MonoFamily, style = MaterialTheme.typography.bodySmall)
                 }
             }
         },

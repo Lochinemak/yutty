@@ -1,5 +1,19 @@
 package xyz.n631023.yutty.ui.settings
 
+import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.animation.animateColorAsState
+import xyz.n631023.yutty.ui.theme.TerminalThemes
+import xyz.n631023.yutty.ui.theme.TerminalTheme
+import xyz.n631023.yutty.ui.theme.MonoFamily
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -30,7 +44,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -83,6 +96,7 @@ class SettingsViewModel(private val graph: AppGraph) : ViewModel() {
     }
 
     fun setFontSize(v: Float) = graph.settings.update { it.copy(fontSizeSp = v) }
+    fun setTheme(id: String) = graph.settings.update { it.copy(themeId = id) }
     fun setKeepalive(secs: Int) = graph.settings.update { it.copy(keepaliveSecs = secs) }
 }
 
@@ -123,8 +137,20 @@ fun SettingsScreen(
                             valueRange = 8f..22f,
                             modifier = Modifier.weight(1f),
                         )
-                        Text("%.1f".format(prefs.fontSizeSp), fontFamily = FontFamily.Monospace,
+                        Text("%.1f".format(prefs.fontSizeSp), fontFamily = MonoFamily,
                             modifier = Modifier.padding(start = 12.dp))
+                    }
+                }
+            }
+            item(key = "theme") {
+                Section(stringResource(R.string.terminal_theme)) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState()).padding(top = 10.dp),
+                    ) {
+                        TerminalThemes.forEach { t ->
+                            ThemeSwatch(t, selected = t.id == prefs.themeId) { vm.setTheme(t.id) }
+                        }
                     }
                 }
             }
@@ -167,7 +193,7 @@ fun SettingsScreen(
                         Text(if (h.port.toInt() == 22) h.host else "${h.host}:${h.port}", style = MaterialTheme.typography.bodyLarge)
                         Text(
                             "${h.algorithm} ${h.fingerprint}",
-                            fontFamily = FontFamily.Monospace,
+                            fontFamily = MonoFamily,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -199,6 +225,42 @@ private fun Section(title: String, content: @Composable () -> Unit) {
     }
 }
 
+/** A small screen in the theme's colours: a prompt and its ANSI colours. */
+@Composable
+private fun ThemeSwatch(theme: TerminalTheme, selected: Boolean, onClick: () -> Unit) {
+    val border by animateColorAsState(
+        if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+        label = "swatch",
+    )
+    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier
+                .size(width = 112.dp, height = 72.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .border(if (selected) 2.dp else 1.dp, border, RoundedCornerShape(12.dp))
+                .background(theme.background)
+                .clickable(onClick = onClick)
+                .padding(10.dp),
+        ) {
+            Row {
+                Text("$ ", color = theme.ansi[2], fontFamily = MonoFamily, fontSize = 12.sp)
+                Text("ls -la", color = theme.foreground, fontFamily = MonoFamily, fontSize = 12.sp)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                for (i in 1..6) {
+                    Box(Modifier.size(10.dp).clip(CircleShape).background(theme.ansi[i]))
+                }
+            }
+        }
+        Text(
+            theme.name,
+            style = MaterialTheme.typography.labelMedium,
+            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
 @Composable
 private fun Link(text: String, onClick: () -> Unit) {
     Text(
@@ -220,6 +282,8 @@ private val licenses = listOf(
     "serde, serde_json" to "MIT / Apache-2.0",
     "UniFFI" to "MPL-2.0",
     "JNA" to "Apache-2.0 / LGPL-2.1",
+    "JetBrains Mono (terminal font)" to "OFL-1.1",
+    "Dracula, Nord, Gruvbox, Solarized (colour schemes)" to "MIT",
     "Jetpack Compose, AndroidX" to "Apache-2.0",
     "Kotlin, kotlinx.coroutines, kotlinx.serialization" to "Apache-2.0",
 )

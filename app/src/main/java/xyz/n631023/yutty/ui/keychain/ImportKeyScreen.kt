@@ -1,5 +1,6 @@
 package xyz.n631023.yutty.ui.keychain
 
+import xyz.n631023.yutty.ui.theme.MonoFamily
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -47,7 +48,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
@@ -222,7 +222,7 @@ fun ImportKeyScreen(
                 label = { Text(stringResource(R.string.import_key)) },
                 placeholder = { Text(stringResource(R.string.import_key_hint)) },
                 lineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 6, maxHeightInLines = 12),
-                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFamily),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, autoCorrectEnabled = false),
                 isError = status is KeyStatus.Invalid,
                 supportingText = { StatusLine(status) },
@@ -271,7 +271,7 @@ private fun StatusLine(status: KeyStatus) {
         is KeyStatus.Invalid -> Text(stringResource(R.string.import_invalid), color = error)
         is KeyStatus.Valid -> Text(
             "${status.type} · ${status.fingerprint}",
-            fontFamily = FontFamily.Monospace,
+            fontFamily = MonoFamily,
             color = MaterialTheme.colorScheme.primary,
         )
     }

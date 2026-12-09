@@ -330,4 +330,6 @@
     <string name="lock_prompt">解锁 Yutty</string>
     <string name="lock_title">Yutty 已锁定</string>
     <string name="lock_unlock">解锁</string>
+    <string name="paste">粘贴</string>
+    <string name="terminal_theme">终端配色</string>
 </resources>

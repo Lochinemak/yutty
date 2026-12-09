@@ -1,5 +1,6 @@
 package xyz.n631023.yutty.ui.files
 
+import xyz.n631023.yutty.ui.theme.MonoFamily
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -85,7 +86,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
@@ -658,7 +658,7 @@ private fun NameDialog(title: String, initial: String, onDismiss: () -> Unit, on
                 isError = field.text.isNotEmpty() && !valid,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                 keyboardActions = KeyboardActions(onDone = { if (valid) onConfirm(name) }),
-                textStyle = MaterialTheme.typography.bodyLarge.copy(fontFamily = FontFamily.Monospace),
+                textStyle = MaterialTheme.typography.bodyLarge.copy(fontFamily = MonoFamily),
                 modifier = Modifier.fillMaxWidth().focusRequester(focus),
             )
         },

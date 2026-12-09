@@ -1,5 +1,6 @@
 package xyz.n631023.yutty.dev
 
+import xyz.n631023.yutty.ui.theme.MonoFamily
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
@@ -24,7 +25,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.metrics.performance.JankStats
@@ -99,7 +99,7 @@ fun TerminalDemoScreen(onBack: () -> Unit) {
             TextButton(onClick = { emulator.clearScreen() }) { Text(stringResource(R.string.term_clear)) }
         }
         if (stats.isNotEmpty()) {
-            Text(stats, fontFamily = FontFamily.Monospace, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 12.dp))
+            Text(stats, fontFamily = MonoFamily, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 12.dp))
         }
         Terminal(
             terminalEmulator = emulator,

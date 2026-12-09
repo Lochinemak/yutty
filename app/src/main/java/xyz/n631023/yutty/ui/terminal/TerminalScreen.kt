@@ -1,5 +1,26 @@
 package xyz.n631023.yutty.ui.terminal
 
+import androidx.core.view.WindowCompat
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.foundation.layout.widthIn
+import kotlinx.coroutines.launch
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.material3.LocalContentColor
+import xyz.n631023.yutty.ui.theme.TerminalTheme
+import xyz.n631023.yutty.ui.theme.terminalTheme
+import androidx.compose.ui.platform.LocalContext
+import xyz.n631023.yutty.ui.theme.terminalTypeface
 import android.content.res.Configuration
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
@@ -76,24 +97,44 @@ import xyz.n631023.yutty.ui.common.sharedHostElement
 import xyz.n631023.yutty.ui.files.FileIcons
 import xyz.n631023.yutty.ui.hosts.Avatar
 
-private val TerminalBg = Color(0xFF0E0F12)
-private val TerminalFg = Color(0xFFE6E6E6)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TerminalScreen(graph: AppGraph, initialSessionId: String, onExit: () -> Unit, onOpenFiles: (String) -> Unit) {
     val sessions by graph.sessions.sessions.collectAsStateWithLifecycle()
     val prefs by graph.settings.terminal.collectAsStateWithLifecycle()
+    val theme = terminalTheme(prefs.themeId)
     val modifiers = remember { StickyModifiers() }
     val snippets by graph.snippets.collectAsStateWithLifecycle()
     var showSnippets by rememberSaveable { mutableStateOf(false) }
+    val context = LocalContext.current
 
     LaunchedEffect(sessions.isEmpty()) { if (sessions.isEmpty()) onExit() }
     if (sessions.isEmpty()) return
 
+    // A theme picked in Settings recolours sessions that are already open.
+    LaunchedEffect(theme, sessions) { sessions.forEach { it.setTheme(theme) } }
+
+    // System bar icons follow the terminal's background, not the app's
+    // theme: dark icons on a dark terminal would vanish.
+    val view = LocalView.current
+    DisposableEffect(theme.isLight) {
+        val window = (view.context as? android.app.Activity)?.window
+        val bars = window?.let { WindowCompat.getInsetsController(it, view) }
+        val wasLight = bars?.isAppearanceLightStatusBars
+        val navWasLight = bars?.isAppearanceLightNavigationBars
+        bars?.isAppearanceLightStatusBars = theme.isLight
+        bars?.isAppearanceLightNavigationBars = theme.isLight
+        onDispose {
+            if (wasLight != null) bars.isAppearanceLightStatusBars = wasLight
+            if (navWasLight != null) bars.isAppearanceLightNavigationBars = navWasLight
+        }
+    }
+
     val start = sessions.indexOfFirst { it.id == initialSessionId }.coerceAtLeast(0)
     val pager = rememberPagerState(initialPage = start) { sessions.size }
     val current = sessions.getOrNull(pager.currentPage) ?: sessions.last()
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
 
     // Arming Ctrl on one tab must not leak to the next.
     LaunchedEffect(pager) { snapshotFlow { pager.currentPage }.collect { modifiers.clearTransients() } }
@@ -101,33 +142,10 @@ fun TerminalScreen(graph: AppGraph, initialSessionId: String, onExit: () -> Unit
     Column(
         Modifier
             .fillMaxSize()
-            .background(TerminalBg)
+            .background(theme.background)
             .statusBarsPadding()
             .imePadding(),
     ) {
-        // Landscape with the keyboard up leaves a few rows at most: give
-        // them all to the terminal.
-        val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
-        AnimatedVisibility(
-            visible = !(landscape && WindowInsets.isImeVisible),
-            enter = expandVertically(MaterialTheme.motionScheme.fastSpatialSpec()),
-            exit = shrinkVertically(MaterialTheme.motionScheme.fastSpatialSpec()),
-        ) {
-            TopBar(
-                current,
-                page = pager.currentPage,
-                pages = sessions.size,
-                onBack = onExit,
-                onFiles = { onOpenFiles(graph.sessions.openFiles(current.host, terminal = current).id) },
-                onSnippets = { showSnippets = true },
-                onEncoding = { enc ->
-                    current.setEncoding(enc)
-                    graph.settings.rememberEncoding(current.host.id, enc)
-                },
-            ) {
-                graph.sessions.close(current.id)
-            }
-        }
         HorizontalPager(
             state = pager,
             key = { sessions.getOrNull(it)?.id ?: it },
@@ -137,6 +155,7 @@ fun TerminalScreen(graph: AppGraph, initialSessionId: String, onExit: () -> Unit
             val session = sessions.getOrNull(page) ?: return@HorizontalPager
             SessionPage(
                 session = session,
+                theme = theme,
                 fontSizeSp = prefs.fontSizeSp,
                 modifiers = modifiers,
                 active = page == pager.currentPage,
@@ -147,7 +166,40 @@ fun TerminalScreen(graph: AppGraph, initialSessionId: String, onExit: () -> Unit
                 onClose = { graph.sessions.close(session.id) },
             )
         }
-        AccessoryKeyBar(current.emulator, modifiers, Modifier.navigationBarsPadding())
+        // Landscape with the keyboard up leaves a few rows at most: give
+        // them all to the terminal.
+        val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+        AnimatedVisibility(
+            visible = !(landscape && WindowInsets.isImeVisible),
+            enter = expandVertically(MaterialTheme.motionScheme.fastSpatialSpec()),
+            exit = shrinkVertically(MaterialTheme.motionScheme.fastSpatialSpec()),
+        ) {
+            SessionBar(
+                sessions = sessions,
+                current = pager.currentPage,
+                theme = theme,
+                onBack = onExit,
+                onSelect = { scope.launch { pager.animateScrollToPage(it) } },
+                onFiles = { onOpenFiles(graph.sessions.openFiles(current.host, terminal = current).id) },
+                onEncoding = { enc ->
+                    current.setEncoding(enc)
+                    graph.settings.rememberEncoding(current.host.id, enc)
+                },
+                onClose = { graph.sessions.close(current.id) },
+            )
+        }
+        AccessoryKeyBar(
+            current.emulator,
+            modifiers,
+            theme,
+            onSnippets = { showSnippets = true },
+            onPaste = {
+                val clip = context.getSystemService(ClipboardManager::class.java)?.primaryClip
+                val text = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
+                if (!text.isNullOrEmpty()) current.paste(text)
+            },
+            modifier = Modifier.navigationBarsPadding(),
+        )
     }
     if (showSnippets) {
         SnippetSheet(
@@ -161,78 +213,123 @@ fun TerminalScreen(graph: AppGraph, initialSessionId: String, onExit: () -> Unit
     }
 }
 
+/**
+ * The strip under the terminal: back, one chip per open session (the
+ * current one can be closed from its chip), files and the menu. Kept low so
+ * the terminal gets the top of the screen, as in other mobile terminals.
+ */
 @Composable
-private fun TopBar(
-    session: TerminalSession,
-    page: Int,
-    pages: Int,
+private fun SessionBar(
+    sessions: List<TerminalSession>,
+    current: Int,
+    theme: TerminalTheme,
     onBack: () -> Unit,
+    onSelect: (Int) -> Unit,
     onFiles: () -> Unit,
-    onSnippets: () -> Unit,
     onEncoding: (String) -> Unit,
     onClose: () -> Unit,
 ) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
-    ) {
-        IconButton(onClick = onBack) {
-            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.back), tint = TerminalFg)
-        }
-        Avatar(session.host.title, session.host.id, Modifier.sharedHostElement("avatar-${session.host.id}"), size = 28)
-        Spacer(Modifier.width(10.dp))
-        Column(Modifier.weight(1f)) {
-            Text(
-                session.host.title,
-                color = TerminalFg,
-                style = MaterialTheme.typography.titleSmall,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.sharedHostElement("title-${session.host.id}"),
-            )
-            Text(
-                if (pages > 1) "${page + 1}/$pages · ${session.host.address}" else session.host.address,
-                color = TerminalFg.copy(alpha = 0.6f),
-                style = MaterialTheme.typography.labelSmall,
-                maxLines = 1,
-            )
-        }
-        val state by session.state.collectAsStateWithLifecycle()
-        if (state is SessionState.Connected) {
-            IconButton(onClick = onSnippets) {
-                Icon(FileIcons.Snippet, contentDescription = stringResource(R.string.snippets_title), tint = TerminalFg)
+    val session = sessions.getOrNull(current) ?: return
+    val state by session.state.collectAsStateWithLifecycle()
+    CompositionLocalProvider(LocalContentColor provides theme.foreground) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth().background(theme.chrome).padding(horizontal = 4.dp, vertical = 4.dp),
+        ) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.back))
             }
-            IconButton(onClick = onFiles) {
-                Icon(FileIcons.Folder, contentDescription = stringResource(R.string.files_title), tint = TerminalFg)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+            ) {
+                sessions.forEachIndexed { i, s ->
+                    SessionChip(s, selected = i == current, theme = theme, onClick = { onSelect(i) }, onClose = onClose)
+                }
             }
-        }
-        val encoding by session.encoding.collectAsStateWithLifecycle()
-        var menu by remember { mutableStateOf(false) }
-        Box {
-            IconButton(onClick = { menu = true }) {
-                Icon(Icons.Filled.MoreVert, contentDescription = stringResource(R.string.more), tint = TerminalFg)
+            if (state is SessionState.Connected) {
+                IconButton(onClick = onFiles) {
+                    Icon(FileIcons.Folder, contentDescription = stringResource(R.string.files_title))
+                }
             }
-            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                Text(
-                    stringResource(R.string.terminal_encoding),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-                )
-                for ((enc, label) in listOf("utf-8" to "UTF-8", "gb18030" to "GB18030")) {
-                    DropdownMenuItem(
-                        text = { Text(label) },
-                        leadingIcon = { RadioButton(selected = encoding == enc, onClick = null) },
-                        onClick = {
-                            menu = false
-                            onEncoding(enc)
-                        },
+            val encoding by session.encoding.collectAsStateWithLifecycle()
+            var menu by remember { mutableStateOf(false) }
+            Box {
+                IconButton(onClick = { menu = true }) {
+                    Icon(Icons.Filled.MoreVert, contentDescription = stringResource(R.string.more))
+                }
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    Text(
+                        stringResource(R.string.terminal_encoding),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
                     )
+                    for ((enc, label) in listOf("utf-8" to "UTF-8", "gb18030" to "GB18030")) {
+                        DropdownMenuItem(
+                            text = { Text(label) },
+                            leadingIcon = { RadioButton(selected = encoding == enc, onClick = null) },
+                            onClick = {
+                                menu = false
+                                onEncoding(enc)
+                            },
+                        )
+                    }
                 }
             }
         }
-        IconButton(onClick = onClose) {
-            Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.close), tint = TerminalFg)
+    }
+}
+
+@Composable
+private fun SessionChip(
+    session: TerminalSession,
+    selected: Boolean,
+    theme: TerminalTheme,
+    onClick: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val state by session.state.collectAsStateWithLifecycle()
+    val bg by animateColorAsState(if (selected) theme.accent.copy(alpha = 0.22f) else theme.cap, label = "chip")
+    val dot = when (state) {
+        SessionState.Connected -> theme.ansi[2]
+        is SessionState.Connecting -> theme.ansi[3]
+        is SessionState.Ended -> theme.ansi[1]
+    }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .height(36.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .background(bg)
+            .clickable(onClick = onClick)
+            .padding(start = 6.dp, end = if (selected) 2.dp else 12.dp),
+    ) {
+        Box(contentAlignment = Alignment.BottomEnd) {
+            Avatar(
+                session.host.title,
+                session.host.id,
+                if (selected) Modifier.sharedHostElement("avatar-${session.host.id}") else Modifier,
+                size = 24,
+            )
+            Box(Modifier.size(8.dp).clip(CircleShape).background(theme.chrome).padding(1.5.dp).clip(CircleShape).background(dot))
+        }
+        Spacer(Modifier.width(8.dp))
+        Text(
+            session.host.title,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .widthIn(max = 160.dp)
+                .then(if (selected) Modifier.sharedHostElement("title-${session.host.id}") else Modifier),
+        )
+        if (selected) {
+            IconButton(onClick = onClose, modifier = Modifier.size(32.dp)) {
+                Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.close), modifier = Modifier.size(18.dp))
+            }
         }
     }
 }
@@ -240,6 +337,7 @@ private fun TopBar(
 @Composable
 private fun SessionPage(
     session: TerminalSession,
+    theme: TerminalTheme,
     fontSizeSp: Float,
     modifiers: StickyModifiers,
     active: Boolean,
@@ -250,13 +348,16 @@ private fun SessionPage(
     val prompt by session.prompt.collectAsStateWithLifecycle()
     val focus = remember { FocusRequester() }
 
-    Box(Modifier.fillMaxSize()) {
+    Box(Modifier.fillMaxSize().background(theme.background)) {
         Terminal(
             terminalEmulator = session.emulator,
-            modifier = Modifier.fillMaxSize(),
+            // Text kept off the screen's edges, which phones round and
+            // gesture over.
+            modifier = Modifier.fillMaxSize().padding(start = 8.dp, end = 4.dp, top = 6.dp),
+            typeface = terminalTypeface(LocalContext.current),
             initialFontSize = fontSizeSp.sp,
-            backgroundColor = TerminalBg,
-            foregroundColor = TerminalFg,
+            backgroundColor = theme.background,
+            foregroundColor = theme.foreground,
             keyboardEnabled = active && state is SessionState.Connected,
             showSoftKeyboard = active && state is SessionState.Connected,
             focusRequester = focus,

@@ -1,5 +1,6 @@
 package xyz.n631023.yutty.ui.sync
 
+import xyz.n631023.yutty.ui.theme.MonoFamily
 import android.text.format.DateUtils
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -37,7 +38,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
@@ -174,7 +174,7 @@ private fun ConflictCard(c: ConflictRecord, modifier: Modifier, onKeep: (Conflic
                 Text(
                     it,
                     style = MaterialTheme.typography.bodySmall,
-                    fontFamily = if (c.kind == ConflictKind.FIELD) FontFamily.Monospace else null,
+                    fontFamily = if (c.kind == ConflictKind.FIELD) MonoFamily else null,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 16.dp),
                 )
@@ -205,7 +205,7 @@ private fun ChoiceRow(c: ConflictRecord, choice: ConflictChoice, onClick: () -> 
             Text(
                 value,
                 style = MaterialTheme.typography.bodyMedium,
-                fontFamily = if (choice.deleted || c.secret) null else FontFamily.Monospace,
+                fontFamily = if (choice.deleted || c.secret) null else MonoFamily,
                 maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
             )
