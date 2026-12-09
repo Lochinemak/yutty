@@ -33,6 +33,10 @@ android {
             minorApiLevel = 1
         }
     }
+    // The NDK whose llvm-strip shrinks the packaged .so files. Without it AGP
+    // looks for its own default NDK and, where that is missing (CI),
+    // packages every library unstripped.
+    ndkVersion = libs.versions.ndk.get()
 
     defaultConfig {
         applicationId = "xyz.n631023.yutty"
