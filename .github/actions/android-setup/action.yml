@@ -12,8 +12,10 @@ runs:
       shell: bash
       run: |
         ndk=$(sed -n 's/^ndk = "\(.*\)"/\1/p' gradle/libs.versions.toml)
-        yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+        # `yes` dies of SIGPIPE when sdkmanager stops reading; that is not a failure.
+        { yes || true; } | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
           "platforms;android-37.1" "ndk;$ndk" > /dev/null
+        test -d "$ANDROID_HOME/platforms/android-37.1" && test -d "$ANDROID_HOME/ndk/$ndk"
     - name: Rust toolchain from rust-toolchain.toml
       shell: bash
       working-directory: rust
