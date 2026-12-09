@@ -1,5 +1,16 @@
 package xyz.n631023.yutty.ui.hosts
 
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.AnimatedVisibility
+import kotlinx.coroutines.flow.update
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.ui.draw.rotate
+import androidx.compose.animation.core.animateFloatAsState
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
@@ -103,6 +114,10 @@ data class HostListState(
     val loaded: Boolean = false,
     val total: Int = 0,
     val sections: List<HostSection> = emptyList(),
+    /** A search is on: every matching group is shown open. */
+    val searching: Boolean = false,
+    /** Groups the user opened; the rest start folded. */
+    val expanded: Set<String> = emptySet(),
 )
 
 class HostListViewModel(private val graph: AppGraph) : ViewModel() {
@@ -127,7 +142,12 @@ class HostListViewModel(private val graph: AppGraph) : ViewModel() {
 
     val query = MutableStateFlow("")
 
-    val state: StateFlow<HostListState> = combine(graph.hosts.hosts, query) { hosts, q ->
+    /** Opened groups; kept while the app runs, so returning from a session keeps them. */
+    private val expanded = MutableStateFlow<Set<String>>(emptySet())
+
+    fun toggle(group: String) = expanded.update { if (group in it) it - group else it + group }
+
+    val state: StateFlow<HostListState> = combine(graph.hosts.hosts, query, expanded) { hosts, q, open ->
         val needle = q.trim()
         val matching = if (needle.isEmpty()) {
             hosts
@@ -141,7 +161,7 @@ class HostListViewModel(private val graph: AppGraph) : ViewModel() {
             .groupBy { it.group }
             .toSortedMap(nullsLast(String.CASE_INSENSITIVE_ORDER))
             .map { (g, list) -> HostSection(g, list.sortedBy { it.title.lowercase() }) }
-        HostListState(loaded = true, total = hosts.size, sections = sections)
+        HostListState(loaded = true, total = hosts.size, sections = sections, searching = needle.isNotEmpty(), expanded = open)
     }.flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), HostListState())
 
@@ -277,6 +297,13 @@ fun HostListScreen(
                         onValueChange = { vm.query.value = it },
                         placeholder = { Text(stringResource(R.string.hosts_search)) },
                         leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                        trailingIcon = {
+                            AnimatedVisibility(query.isNotEmpty(), enter = fadeIn() + scaleIn(), exit = fadeOut() + scaleOut()) {
+                                IconButton(onClick = { vm.query.value = "" }) {
+                                    Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.hosts_search_clear))
+                                }
+                            }
+                        },
                         singleLine = true,
                         shape = RoundedCornerShape(28.dp),
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
@@ -290,17 +317,35 @@ fun HostListScreen(
                 if (state.loaded && state.total == 0) {
                     item(key = "empty", contentType = "empty") { EmptyHosts() }
                 }
+                val grouped = state.sections.any { it.title != null }
                 state.sections.forEach { section ->
-                    item(key = "g:${section.title}", contentType = "header") {
-                        Text(
-                            text = section.title ?: stringResource(R.string.hosts_ungrouped),
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier
-                                .animateItem()
-                                .padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 4.dp),
-                        )
+                    val group = section.title
+                    // Hosts outside any group are always shown; a group opens on tap.
+                    val open = group == null || state.searching || group in state.expanded
+                    if (group != null) {
+                        item(key = "g:$group", contentType = "group") {
+                            GroupRow(
+                                name = group,
+                                count = section.hosts.size,
+                                open = open,
+                                enabled = !state.searching,
+                                onClick = { vm.toggle(group) },
+                                modifier = Modifier.animateItem(),
+                            )
+                        }
+                    } else if (grouped) {
+                        item(key = "g:", contentType = "header") {
+                            Text(
+                                text = stringResource(R.string.hosts_ungrouped),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .animateItem()
+                                    .padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 4.dp),
+                            )
+                        }
                     }
+                    if (!open) return@forEach
                     items(section.hosts, key = { it.id }, contentType = { "host" }) { host ->
                         HostRow(
                             host = host,
@@ -311,6 +356,47 @@ fun HostListScreen(
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+/** A folded or open group: its name, how many hosts it has, and a chevron. */
+@Composable
+private fun GroupRow(name: String, count: Int, open: Boolean, enabled: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    val turn by animateFloatAsState(if (open) 90f else 0f, MaterialTheme.motionScheme.fastSpatialSpec(), label = "chevron")
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MaterialTheme.colorScheme.primaryContainer),
+            ) {
+                Icon(FileIcons.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(22.dp))
+            }
+            Column(Modifier.weight(1f).padding(horizontal = 14.dp)) {
+                Text(name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    pluralStringResource(R.plurals.hosts_group_count, count, count),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (enabled) {
+                Icon(
+                    Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.rotate(turn),
+                )
             }
         }
     }

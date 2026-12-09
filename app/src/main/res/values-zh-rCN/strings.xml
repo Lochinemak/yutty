@@ -332,4 +332,8 @@
     <string name="lock_unlock">解锁</string>
     <string name="paste">粘贴</string>
     <string name="terminal_theme">终端配色</string>
+    <string name="hosts_search_clear">清空搜索</string>
+    <plurals name="hosts_group_count">
+        <item quantity="other">%d 台主机</item>
+    </plurals>
 </resources>

@@ -341,4 +341,9 @@
     <string name="lock_unlock">Unlock</string>
     <string name="paste">Paste</string>
     <string name="terminal_theme">Terminal theme</string>
+    <string name="hosts_search_clear">Clear search</string>
+    <plurals name="hosts_group_count">
+        <item quantity="one">%d host</item>
+        <item quantity="other">%d hosts</item>
+    </plurals>
 </resources>
