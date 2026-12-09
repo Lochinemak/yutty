@@ -8,5 +8,5 @@ description = "Dev-only SSH server with a scripted fake shell, for trying the ap
 
 [dependencies]
 russh.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "io-util"] }
 rand = { version = "0.10", features = ["thread_rng"] }

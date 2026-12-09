@@ -15,6 +15,7 @@ async-trait = "0.1"
 thiserror = "2"
 tokio = { version = "1.54", default-features = false }
 russh = "0.66.1"
+russh-sftp = { version = "4.0", features = ["raw-string"] }
 
 [profile.release]
 lto = "thin"

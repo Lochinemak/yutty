@@ -16,8 +16,8 @@ import xyz.n631023.yutty.data.HostSummary
 import xyz.n631023.yutty.data.TerminalPrefs
 
 /**
- * Process-wide list of open terminals. Keeps the foreground service running
- * while at least one session is alive, so Android does not kill connections
+ * Process-wide list of open terminals and file browsers. Keeps the
+ * foreground service running while at least one is alive or transferring, so Android does not kill connections
  * when the app is in the background.
  */
 class SessionRegistry(
@@ -48,6 +48,49 @@ class SessionRegistry(
 
     fun find(id: String): TerminalSession? = _sessions.value.firstOrNull { it.id == id }
 
+    private val _files = MutableStateFlow<List<FileSession>>(emptyList())
+    val files: StateFlow<List<FileSession>> = _files.asStateFlow()
+
+    /**
+     * Opens a file browser for [host]. SFTP runs on a live terminal's
+     * connection when there is one ([terminal], or any terminal connected to
+     * the host), so there is no second login. A browser still open for the
+     * same host and connection is reused.
+     */
+    fun openFiles(host: HostSummary, terminal: TerminalSession? = null): FileSession {
+        val connected = { t: TerminalSession -> t.state.value is SessionState.Connected }
+        val viaTerminal = terminal?.takeIf(connected)
+            ?: _sessions.value.firstOrNull { it.host.id == host.id && connected(it) }
+        _files.value.firstOrNull {
+            it.host.id == host.id && it.state.value !is SessionState.Ended && it.viaTerminal == (viaTerminal != null)
+        }?.let {
+            it.keep()
+            return it
+        }
+        val session = FileSession(
+            id = UUID.randomUUID().toString(),
+            host = host,
+            core = core,
+            vault = vault,
+            prefs = prefs(),
+            terminal = viaTerminal,
+            context = context.applicationContext,
+            parent = scope,
+            onChanged = { s ->
+                if (s.state.value is SessionState.Ended && !s.busy) {
+                    _files.update { list -> list.filterNot { it === s } }
+                }
+                refreshService()
+            },
+        )
+        _files.update { it + session }
+        session.start()
+        refreshService()
+        return session
+    }
+
+    fun findFiles(id: String): FileSession? = _files.value.firstOrNull { it.id == id }
+
     /** Disconnects (if needed) and removes the tab. */
     fun close(id: String) {
         val s = find(id) ?: return
@@ -57,7 +100,10 @@ class SessionRegistry(
         refreshService()
     }
 
-    val liveCount: Int get() = _sessions.value.count { it.state.value !is SessionState.Ended }
+    /** Terminals and file browsers still connected (or still transferring). */
+    val liveCount: Int
+        get() = _sessions.value.count { it.state.value !is SessionState.Ended } +
+            _files.value.count { it.state.value !is SessionState.Ended || it.busy }
 
     private fun refreshService() {
         val intent = Intent(context, SessionService::class.java)

@@ -12,7 +12,7 @@ use tokio::net::TcpListener;
 use yutty_ssh::known_hosts::KnownHosts;
 use yutty_ssh::session::{
     AuthMethod, Chunk, ConnectSpec, Credentials, HostKeyPrompt, KiPrompt, Prompter, SecretKind,
-    Shell, SshError, Stage, connect_shell,
+    Shell, ShellSpec, SshError, Stage,
 };
 use zeroize::Zeroizing;
 
@@ -270,11 +270,22 @@ fn spec(port: u16, user: &str, method: AuthMethod, credentials: Credentials) -> 
         credentials,
         keepalive_interval: Some(Duration::from_secs(30)),
         keepalive_max: 10,
+    }
+}
+
+async fn connect_shell(
+    spec: ConnectSpec,
+    known_hosts: Arc<StdMutex<KnownHosts>>,
+    prompter: Arc<dyn Prompter>,
+    now_ms: u64,
+) -> Result<Shell, SshError> {
+    let shell = ShellSpec {
         term: "xterm-256color".into(),
         cols: 80,
         rows: 24,
         env: vec![("LANG".into(), "en_US.UTF-8".into())],
-    }
+    };
+    yutty_ssh::session::connect_shell(spec, shell, known_hosts, prompter, now_ms).await
 }
 
 async fn read_until(shell: &Shell, needle: &str) -> String {

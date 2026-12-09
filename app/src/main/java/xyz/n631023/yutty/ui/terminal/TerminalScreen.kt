@@ -62,6 +62,7 @@ import xyz.n631023.yutty.session.EndReason
 import xyz.n631023.yutty.session.SessionState
 import xyz.n631023.yutty.session.TerminalSession
 import xyz.n631023.yutty.ui.common.sharedHostElement
+import xyz.n631023.yutty.ui.files.FileIcons
 import xyz.n631023.yutty.ui.hosts.Avatar
 
 private val TerminalBg = Color(0xFF0E0F12)
@@ -69,7 +70,7 @@ private val TerminalFg = Color(0xFFE6E6E6)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun TerminalScreen(graph: AppGraph, initialSessionId: String, onExit: () -> Unit) {
+fun TerminalScreen(graph: AppGraph, initialSessionId: String, onExit: () -> Unit, onOpenFiles: (String) -> Unit) {
     val sessions by graph.sessions.sessions.collectAsStateWithLifecycle()
     val prefs by graph.settings.terminal.collectAsStateWithLifecycle()
     val modifiers = remember { StickyModifiers() }
@@ -99,7 +100,13 @@ fun TerminalScreen(graph: AppGraph, initialSessionId: String, onExit: () -> Unit
             enter = expandVertically(MaterialTheme.motionScheme.fastSpatialSpec()),
             exit = shrinkVertically(MaterialTheme.motionScheme.fastSpatialSpec()),
         ) {
-            TopBar(current, page = pager.currentPage, pages = sessions.size, onBack = onExit) {
+            TopBar(
+                current,
+                page = pager.currentPage,
+                pages = sessions.size,
+                onBack = onExit,
+                onFiles = { onOpenFiles(graph.sessions.openFiles(current.host, terminal = current).id) },
+            ) {
                 graph.sessions.close(current.id)
             }
         }
@@ -127,7 +134,7 @@ fun TerminalScreen(graph: AppGraph, initialSessionId: String, onExit: () -> Unit
 }
 
 @Composable
-private fun TopBar(session: TerminalSession, page: Int, pages: Int, onBack: () -> Unit, onClose: () -> Unit) {
+private fun TopBar(session: TerminalSession, page: Int, pages: Int, onBack: () -> Unit, onFiles: () -> Unit, onClose: () -> Unit) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
@@ -152,6 +159,12 @@ private fun TopBar(session: TerminalSession, page: Int, pages: Int, onBack: () -
                 style = MaterialTheme.typography.labelSmall,
                 maxLines = 1,
             )
+        }
+        val state by session.state.collectAsStateWithLifecycle()
+        if (state is SessionState.Connected) {
+            IconButton(onClick = onFiles) {
+                Icon(FileIcons.Folder, contentDescription = stringResource(R.string.files_title), tint = TerminalFg)
+            }
         }
         IconButton(onClick = onClose) {
             Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.close), tint = TerminalFg)

@@ -1,5 +1,6 @@
 //! Connect, authenticate, open an interactive shell, and move bytes.
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -50,6 +51,11 @@ pub struct ConnectSpec {
     pub keepalive_interval: Option<Duration>,
     /// Unanswered keepalives before the connection is declared dead.
     pub keepalive_max: usize,
+}
+
+/// What an interactive shell channel asks for.
+#[derive(Debug, Clone)]
+pub struct ShellSpec {
     pub term: String,
     pub cols: u32,
     pub rows: u32,
@@ -62,6 +68,7 @@ pub enum Stage {
     Connecting,
     Handshake,
     Authenticating,
+    /// Opening the shell or SFTP channel.
     OpeningShell,
     Ready,
 }
@@ -139,11 +146,102 @@ enum Input {
     Close,
 }
 
+/// An authenticated SSH connection. Shells and SFTP sessions each hold a
+/// [`Lease`] on it; the connection is closed when the last lease is
+/// released (or dropped).
+#[derive(Clone)]
+pub struct Connection {
+    inner: Arc<ConnInner>,
+}
+
+struct ConnInner {
+    handle: client::Handle<Client>,
+    leases: AtomicUsize,
+}
+
+/// One user of a [`Connection`].
+pub(crate) struct Lease {
+    conn: Connection,
+    released: AtomicBool,
+}
+
+impl Lease {
+    fn new(conn: &Connection) -> Lease {
+        conn.inner.leases.fetch_add(1, Ordering::SeqCst);
+        Lease {
+            conn: conn.clone(),
+            released: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// Gives the lease back; the last one disconnects.
+    pub(crate) async fn release(&self) {
+        if self.released.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if self.conn.inner.leases.fetch_sub(1, Ordering::SeqCst) == 1 {
+            let _ = self
+                .conn
+                .inner
+                .handle
+                .disconnect(russh::Disconnect::ByApplication, "", "en")
+                .await;
+        }
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // Without a release the count only matters for other leases: the
+        // russh handle disconnects on its own once the last clone is gone.
+        if !self.released.swap(true, Ordering::SeqCst) {
+            self.conn.inner.leases.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Connection {
+    pub fn is_closed(&self) -> bool {
+        self.inner.handle.is_closed()
+    }
+
+    pub(crate) fn handle(&self) -> &client::Handle<Client> {
+        &self.inner.handle
+    }
+
+    pub(crate) fn lease(&self) -> Lease {
+        Lease::new(self)
+    }
+
+    /// Opens an interactive shell with a PTY on this connection.
+    pub async fn open_shell(&self, spec: &ShellSpec) -> Result<Shell, SshError> {
+        let lease = self.lease();
+        let channel = self.inner.handle.channel_open_session().await?;
+        for (k, v) in &spec.env {
+            let _ = channel.set_env(false, k.as_str(), v.as_str()).await;
+        }
+        let modes = [
+            (Pty::ECHO, 1),
+            (Pty::TTY_OP_ISPEED, 38400),
+            (Pty::TTY_OP_OSPEED, 38400),
+        ];
+        channel
+            .request_pty(false, &spec.term, spec.cols, spec.rows, 0, 0, &modes)
+            .await?;
+        channel.request_shell(true).await?;
+        Ok(Shell::start(channel, lease))
+    }
+}
+
 /// An interactive shell on a live connection.
 pub struct Shell {
     input: mpsc::UnboundedSender<Input>,
     output: Mutex<mpsc::Receiver<Chunk>>,
-    handle: Arc<client::Handle<Client>>,
+    lease: Lease,
 }
 
 impl Shell {
@@ -167,24 +265,28 @@ impl Shell {
         let _ = self.input.send(Input::Resize(cols, rows));
     }
 
+    /// Closes the shell channel. The connection goes too, unless an SFTP
+    /// session opened on it is still in use.
     pub async fn close(&self) {
         let _ = self.input.send(Input::Close);
-        let _ = self
-            .handle
-            .disconnect(russh::Disconnect::ByApplication, "", "en")
-            .await;
+        self.lease.release().await;
+    }
+
+    /// The connection this shell runs on, for opening SFTP next to it.
+    pub fn connection(&self) -> &Connection {
+        self.lease.connection()
     }
 }
 
 /// Connects, verifies the host key against `known_hosts` (asking the
-/// prompter when it is unknown or changed), authenticates and opens a shell.
+/// prompter when it is unknown or changed) and authenticates.
 /// `known_hosts` is updated in place when the user trusts a key.
-pub async fn connect_shell(
+pub async fn connect(
     spec: ConnectSpec,
     known_hosts: Arc<StdMutex<KnownHosts>>,
     prompter: Arc<dyn Prompter>,
     now_ms: u64,
-) -> Result<Shell, SshError> {
+) -> Result<Connection, SshError> {
     let mut config = client::Config {
         keepalive_interval: spec.keepalive_interval,
         keepalive_max: spec.keepalive_max,
@@ -192,7 +294,8 @@ pub async fn connect_shell(
         nodelay: true,
         ..Default::default()
     };
-    // A bigger window keeps bulk output (logs, `cat`) flowing on high-latency links.
+    // A bigger window keeps bulk output (logs, `cat`, SFTP downloads)
+    // flowing on high-latency links.
     config.window_size = 4 * 1024 * 1024;
     let config = Arc::new(config);
 
@@ -231,22 +334,31 @@ pub async fn connect_shell(
         Err(_) => return Err(SshError::Timeout),
         Ok(r) => r?,
     }
+    Ok(Connection {
+        inner: Arc::new(ConnInner {
+            handle,
+            leases: AtomicUsize::new(0),
+        }),
+    })
+}
 
+/// [`connect`], then [`Connection::open_shell`].
+pub async fn connect_shell(
+    spec: ConnectSpec,
+    shell: ShellSpec,
+    known_hosts: Arc<StdMutex<KnownHosts>>,
+    prompter: Arc<dyn Prompter>,
+    now_ms: u64,
+) -> Result<Shell, SshError> {
+    let conn = connect(spec, known_hosts, prompter.clone(), now_ms).await?;
     prompter.stage(Stage::OpeningShell);
-    let channel = handle.channel_open_session().await?;
-    for (k, v) in &spec.env {
-        let _ = channel.set_env(false, k.as_str(), v.as_str()).await;
-    }
-    let modes = [
-        (Pty::ECHO, 1),
-        (Pty::TTY_OP_ISPEED, 38400),
-        (Pty::TTY_OP_OSPEED, 38400),
-    ];
-    channel
-        .request_pty(false, &spec.term, spec.cols, spec.rows, 0, 0, &modes)
-        .await?;
-    channel.request_shell(true).await?;
+    let shell = conn.open_shell(&shell).await?;
+    prompter.stage(Stage::Ready);
+    Ok(shell)
+}
 
+impl Shell {
+    fn start(channel: russh::Channel<client::Msg>, lease: Lease) -> Shell {
     let (mut read_half, write_half) = channel.split();
     let (out_tx, out_rx) = mpsc::channel(CHUNK_QUEUE);
     tokio::spawn(async move {
@@ -319,12 +431,12 @@ pub async fn connect_shell(
         }
     });
 
-    prompter.stage(Stage::Ready);
-    Ok(Shell {
-        input: in_tx,
-        output: Mutex::new(out_rx),
-        handle: Arc::new(handle),
-    })
+        Shell {
+            input: in_tx,
+            output: Mutex::new(out_rx),
+            lease,
+        }
+    }
 }
 
 async fn authenticate(

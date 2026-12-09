@@ -92,6 +92,7 @@ import xyz.n631023.yutty.data.HostSummary
 import xyz.n631023.yutty.session.SessionState
 import xyz.n631023.yutty.session.TerminalSession
 import xyz.n631023.yutty.ui.common.sharedHostElement
+import xyz.n631023.yutty.ui.files.FileIcons
 
 @Immutable
 data class HostSection(val title: String?, val hosts: List<HostSummary>)
@@ -146,6 +147,8 @@ class HostListViewModel(private val graph: AppGraph) : ViewModel() {
     val sessions = graph.sessions.sessions
 
     fun connect(host: HostSummary): String = graph.sessions.open(host).id
+
+    fun openFiles(host: HostSummary): String = graph.sessions.openFiles(host).id
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -153,6 +156,7 @@ class HostListViewModel(private val graph: AppGraph) : ViewModel() {
 fun HostListScreen(
     graph: AppGraph,
     onOpenSession: (String) -> Unit,
+    onOpenFiles: (String) -> Unit,
     onEdit: (String?) -> Unit,
     onSettings: () -> Unit,
     onKeychain: () -> Unit,
@@ -185,6 +189,19 @@ fun HostListScreen(
                 notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
             onOpenSession(vm.connect(host))
+        }
+    }
+    val openFiles: (HostSummary) -> Unit = { host ->
+        if (!host.supported) {
+            scope.launch { snackbar.showSnackbar(unsupportedText.format(host.protocol)) }
+        } else {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            onOpenFiles(vm.openFiles(host))
         }
     }
 
@@ -283,6 +300,7 @@ fun HostListScreen(
                         HostRow(
                             host = host,
                             onClick = { connect(host) },
+                            onFiles = { openFiles(host) },
                             onEdit = { onEdit(host.id) },
                             modifier = Modifier.animateItem(),
                         )
@@ -294,7 +312,7 @@ fun HostListScreen(
 }
 
 @Composable
-private fun HostRow(host: HostSummary, onClick: () -> Unit, onEdit: () -> Unit, modifier: Modifier = Modifier) {
+private fun HostRow(host: HostSummary, onClick: () -> Unit, onFiles: () -> Unit, onEdit: () -> Unit, modifier: Modifier = Modifier) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = modifier
@@ -320,6 +338,11 @@ private fun HostRow(host: HostSummary, onClick: () -> Unit, onEdit: () -> Unit, 
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+        }
+        if (host.supported) {
+            IconButton(onClick = onFiles) {
+                Icon(FileIcons.Folder, contentDescription = stringResource(R.string.files_title))
+            }
         }
         IconButton(onClick = onEdit) {
             Icon(Icons.Filled.Edit, contentDescription = stringResource(R.string.edit_title))

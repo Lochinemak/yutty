@@ -10,10 +10,10 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use yutty_ssh::known_hosts::KnownHosts;
-use yutty_ssh::session::{self, Chunk, ConnectSpec, Credentials, Shell};
+use yutty_ssh::session::{self, Chunk, ConnectSpec, Connection, Credentials, Shell, ShellSpec};
 use zeroize::Zeroizing;
 
-use crate::{FfiError, Vault, on_runtime};
+use crate::{FfiError, SftpSession, Vault, on_runtime};
 use yutty_vault::resolve::Method;
 
 const KNOWN_HOSTS_FILE: &str = "known_hosts.json";
@@ -168,12 +168,14 @@ impl Core {
             keepalive_interval: (request.keepalive_secs > 0)
                 .then(|| Duration::from_secs(request.keepalive_secs.into())),
             keepalive_max: request.keepalive_max as usize,
+        };
+        let shell = ShellSpec {
             term: request.term,
             cols: request.cols,
             rows: request.rows,
             env: request.env.into_iter().map(|e| (e.name, e.value)).collect(),
         };
-        self.open_shell(spec, prompts).await
+        self.open_shell(spec, shell, prompts).await
     }
 
     /// Connects to a saved host. Address, username and saved secrets are
@@ -185,30 +187,34 @@ impl Core {
         options: SessionOptions,
         prompts: Arc<dyn Prompts>,
     ) -> Result<Arc<SshSession>, FfiError> {
-        let c = vault.credentials(&host_id)?;
-        let spec = ConnectSpec {
-            host: c.host,
-            port: c.port,
-            username: c.username,
-            method: match c.method {
-                Method::Password => session::AuthMethod::Password,
-                Method::Key | Method::Certificate => session::AuthMethod::Key,
-                Method::Auto => session::AuthMethod::Auto,
-            },
-            credentials: Credentials { password: c.password, private_key: c.private_key, passphrase: c.passphrase },
-            // Keepalive synced in the vault (per host or global) wins over
-            // the app's local preference in `options`.
-            keepalive_interval: {
-                let secs = c.keepalive.map_or(options.keepalive_secs, |k| k.0);
-                (secs > 0).then(|| Duration::from_secs(secs.into()))
-            },
-            keepalive_max: c.keepalive.map_or(options.keepalive_max, |k| k.1) as usize,
+        let spec = host_spec(&vault, &host_id, options.keepalive_secs, options.keepalive_max)?;
+        let shell = ShellSpec {
             term: options.term,
             cols: options.cols,
             rows: options.rows,
             env: options.env.into_iter().map(|e| (e.name, e.value)).collect(),
         };
-        self.open_shell(spec, prompts).await
+        self.open_shell(spec, shell, prompts).await
+    }
+
+    /// Connects to a saved host and opens SFTP only, without a shell.
+    /// `keepalive_*` are the app's defaults; the vault's settings win.
+    pub async fn connect_host_sftp(
+        &self,
+        vault: Arc<Vault>,
+        host_id: String,
+        keepalive_secs: u32,
+        keepalive_max: u32,
+        prompts: Arc<dyn Prompts>,
+    ) -> Result<Arc<SftpSession>, FfiError> {
+        let spec = host_spec(&vault, &host_id, keepalive_secs, keepalive_max)?;
+        let (conn, prompts) = self.connection(spec, prompts).await?;
+        prompts.stage(ConnectStage::OpeningShell);
+        // On failure the connection is dropped with the future, which
+        // disconnects it: nothing else holds it yet.
+        let sftp = on_runtime(async move { conn.open_sftp().await }).await?;
+        prompts.stage(ConnectStage::Ready);
+        Ok(SftpSession::new(sftp))
     }
 
     pub fn known_hosts(&self) -> Vec<KnownHostRecord> {
@@ -237,18 +243,58 @@ impl Core {
     }
 }
 
+/// Address, user, auth method, saved secrets and keepalive of a saved host.
+fn host_spec(vault: &Vault, host_id: &str, keepalive_secs: u32, keepalive_max: u32) -> Result<ConnectSpec, FfiError> {
+    let c = vault.credentials(host_id)?;
+    Ok(ConnectSpec {
+        host: c.host,
+        port: c.port,
+        username: c.username,
+        method: match c.method {
+            Method::Password => session::AuthMethod::Password,
+            Method::Key | Method::Certificate => session::AuthMethod::Key,
+            Method::Auto => session::AuthMethod::Auto,
+        },
+        credentials: Credentials { password: c.password, private_key: c.private_key, passphrase: c.passphrase },
+        // Keepalive synced in the vault (per host or global) wins over the
+        // app's local preference.
+        keepalive_interval: {
+            let secs = c.keepalive.map_or(keepalive_secs, |k| k.0);
+            (secs > 0).then(|| Duration::from_secs(secs.into()))
+        },
+        keepalive_max: c.keepalive.map_or(keepalive_max, |k| k.1) as usize,
+    })
+}
+
 impl Core {
-    async fn open_shell(&self, spec: ConnectSpec, prompts: Arc<dyn Prompts>) -> Result<Arc<SshSession>, FfiError> {
+    /// Connects and authenticates, saving any host key the user trusted.
+    async fn connection(
+        &self,
+        spec: ConnectSpec,
+        prompts: Arc<dyn Prompts>,
+    ) -> Result<(Connection, Arc<dyn Prompts>), FfiError> {
         let known_hosts = self.known_hosts.clone();
         let before = known_hosts.lock().unwrap().clone();
-        let prompter = Arc::new(PromptBridge(prompts));
-        let result = on_runtime(session::connect_shell(spec, known_hosts.clone(), prompter, now_ms())).await;
+        let prompter = Arc::new(PromptBridge(prompts.clone()));
+        let result = on_runtime(session::connect(spec, known_hosts.clone(), prompter, now_ms())).await;
 
         let after = known_hosts.lock().unwrap().clone();
         if after != before {
             save_known_hosts(&self.data_dir, &after)?;
         }
-        let shell = result?;
+        Ok((result?, prompts))
+    }
+
+    async fn open_shell(
+        &self,
+        spec: ConnectSpec,
+        shell: ShellSpec,
+        prompts: Arc<dyn Prompts>,
+    ) -> Result<Arc<SshSession>, FfiError> {
+        let (conn, prompts) = self.connection(spec, prompts).await?;
+        prompts.stage(ConnectStage::OpeningShell);
+        let shell = on_runtime(async move { conn.open_shell(&shell).await }).await?;
+        prompts.stage(ConnectStage::Ready);
         Ok(Arc::new(SshSession { shell }))
     }
 }
@@ -284,6 +330,14 @@ impl SshSession {
     /// (Not named `close`: that clashes with Kotlin's `AutoCloseable`.)
     pub async fn disconnect(&self) {
         self.shell.close().await;
+    }
+
+    /// Opens SFTP on this session's connection: no second login. The
+    /// connection stays up until both the shell and the SFTP session close.
+    pub async fn open_sftp(&self) -> Result<Arc<SftpSession>, FfiError> {
+        let conn = self.shell.connection().clone();
+        let sftp = on_runtime(async move { conn.open_sftp().await }).await?;
+        Ok(SftpSession::new(sftp))
     }
 }
 

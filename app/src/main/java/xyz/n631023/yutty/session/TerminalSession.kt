@@ -26,10 +26,10 @@ import xyz.n631023.yutty.core.EnvVar
 import xyz.n631023.yutty.core.FfiException
 import xyz.n631023.yutty.core.HostKeyPrompt
 import xyz.n631023.yutty.core.KiPrompt
-import xyz.n631023.yutty.core.Prompts
 import xyz.n631023.yutty.core.SecretKind
 import xyz.n631023.yutty.core.SessionEvent
 import xyz.n631023.yutty.core.SessionOptions
+import xyz.n631023.yutty.core.SftpSession
 import xyz.n631023.yutty.core.SshSession
 import xyz.n631023.yutty.core.Vault
 import xyz.n631023.yutty.data.HostSummary
@@ -75,8 +75,10 @@ class TerminalSession(
     private val _state = MutableStateFlow<SessionState>(SessionState.Connecting(ConnectStage.CONNECTING))
     val state: StateFlow<SessionState> = _state.asStateFlow()
 
-    private val _prompt = MutableStateFlow<PendingPrompt?>(null)
-    val prompt: StateFlow<PendingPrompt?> = _prompt.asStateFlow()
+    private val prompts = PromptBroker { stage ->
+        if (_state.value is SessionState.Connecting) _state.value = SessionState.Connecting(stage)
+    }
+    val prompt: StateFlow<PendingPrompt?> = prompts.prompt
 
     @Volatile private var ssh: SshSession? = null
     private val size = MutableStateFlow<Pair<Int, Int>?>(null)
@@ -115,9 +117,9 @@ class TerminalSession(
             env = listOf(EnvVar("LANG", "en_US.UTF-8")),
         )
         val session = try {
-            core.await().connectHost(vault.await(), host.id, options, PromptBridge())
+            core.await().connectHost(vault.await(), host.id, options, prompts)
         } catch (e: FfiException) {
-            end(endReason(e), e.message)
+            end(endReason(e), e.detailText())
             return
         }
         ssh = session
@@ -136,7 +138,7 @@ class TerminalSession(
     }
 
     private fun end(reason: EndReason, detail: String?) {
-        _prompt.value = null
+        prompts.clear()
         _state.value = SessionState.Ended(reason, detail)
         Log.i(TAG, "session $id ended: $reason")
         onEnded(this)
@@ -153,6 +155,12 @@ class TerminalSession(
         }
     }
 
+    /**
+     * Opens SFTP on this terminal's connection, so the file browser needs
+     * no second login. `null` when the terminal is not connected.
+     */
+    suspend fun openSftp(): SftpSession? = ssh?.openSftp()
+
     fun release() {
         scope.cancel()
         try {
@@ -164,39 +172,10 @@ class TerminalSession(
         ssh = null
     }
 
-    private inner class PromptBridge : Prompts {
-        override suspend fun confirmHostKey(prompt: HostKeyPrompt): Boolean =
-            ask(CompletableDeferred<Boolean>()) { PendingPrompt.HostKey(prompt, it) }
-
-        override suspend fun secret(kind: SecretKind, label: String): String? =
-            ask(CompletableDeferred<String?>()) { PendingPrompt.Secret(kind, label, it) }
-
-        override suspend fun keyboardInteractive(
-            name: String,
-            instructions: String,
-            prompts: List<KiPrompt>,
-        ): List<String>? = ask(CompletableDeferred<List<String>?>()) {
-            PendingPrompt.Interactive(name, instructions, prompts, it)
-        }
-
-        override fun stage(stage: ConnectStage) {
-            if (_state.value is SessionState.Connecting) _state.value = SessionState.Connecting(stage)
-        }
-
-        private suspend fun <T> ask(answer: CompletableDeferred<T>, make: (CompletableDeferred<T>) -> PendingPrompt): T {
-            _prompt.value = make(answer)
-            return try {
-                answer.await()
-            } finally {
-                _prompt.value = null
-            }
-        }
-    }
-
-    private companion object {
+    internal companion object {
         const val TAG = "YuttySession"
 
-        fun endReason(e: FfiException): EndReason = when (e) {
+        internal fun endReason(e: FfiException): EndReason = when (e) {
             is FfiException.Cancelled -> EndReason.Cancelled
             is FfiException.HostKeyRejected -> EndReason.HostKeyRejected
             is FfiException.AuthFailed -> EndReason.AuthFailed

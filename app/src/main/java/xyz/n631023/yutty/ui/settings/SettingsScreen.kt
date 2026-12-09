@@ -202,6 +202,8 @@ private val licenses = listOf(
     "ConnectBot termlib" to "Apache-2.0",
     "libvterm" to "MIT",
     "russh" to "Apache-2.0",
+    "russh-sftp" to "Apache-2.0",
+    "Material icons (file browser glyphs)" to "Apache-2.0",
     "Tokio" to "MIT",
     "RustCrypto (aes-gcm, pbkdf2, sha2, hmac)" to "MIT / Apache-2.0",
     "aws-lc-rs" to "ISC / Apache-2.0",

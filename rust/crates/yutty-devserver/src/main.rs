@@ -9,8 +9,15 @@
 //!
 //! Commands: `help`, `colors`, `flood`, `keys` (alternate screen showing the
 //! escape sequences of keys pressed; `q` to leave), `exit`.
+//!
+//! SFTP is off unless `YUTTY_SFTP_ROOT` names a directory. Then the `sftp`
+//! subsystem runs OpenSSH's `sftp-server` starting in that directory. It is
+//! NOT a chroot: the client can reach anything your user can, so only point
+//! it at a scratch directory and keep the server on localhost.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::Arc;
 
 use russh::keys::{Algorithm, PrivateKey, PublicKey};
@@ -40,19 +47,31 @@ async fn main() {
     });
     let listener = TcpListener::bind(("127.0.0.1", port)).await.expect("bind");
     eprintln!("yutty-devserver on 127.0.0.1:{port} (emulator: 10.0.2.2:{port}), user {USER} / {PASSWORD}, {} authorized keys", authorized.len());
-    Dev { authorized: Arc::new(authorized) }.run_on_socket(config, &listener).await.unwrap();
+    let sftp_root = std::env::var_os("YUTTY_SFTP_ROOT").map(PathBuf::from);
+    match &sftp_root {
+        Some(root) => eprintln!("sftp: {} via {}", root.display(), sftp_server().unwrap_or("(no sftp-server found)")),
+        None => eprintln!("sftp: off (set YUTTY_SFTP_ROOT to a scratch directory)"),
+    }
+    Dev { authorized: Arc::new(authorized), sftp_root: sftp_root.map(Arc::new) }.run_on_socket(config, &listener).await.unwrap();
+}
+
+fn sftp_server() -> Option<&'static str> {
+    ["/usr/libexec/sftp-server", "/usr/lib/openssh/sftp-server", "/usr/lib/ssh/sftp-server"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists())
 }
 
 #[derive(Clone)]
 struct Dev {
     authorized: Arc<Vec<PublicKey>>,
+    sftp_root: Option<Arc<PathBuf>>,
 }
 
 impl server::Server for Dev {
     type Handler = Conn;
     fn new_client(&mut self, peer: Option<std::net::SocketAddr>) -> Conn {
         eprintln!("connection from {peer:?}");
-        Conn { authorized: self.authorized.clone(), ..Conn::default() }
+        Conn { authorized: self.authorized.clone(), sftp_root: self.sftp_root.clone(), ..Conn::default() }
     }
 }
 
@@ -62,6 +81,12 @@ struct Conn {
     size: (u32, u32),
     keys_mode: bool,
     authorized: Arc<Vec<PublicKey>>,
+    sftp_root: Option<Arc<PathBuf>>,
+    /// Session channels not yet claimed by a shell or the SFTP subsystem.
+    channels: HashMap<ChannelId, Channel<Msg>>,
+    /// Channels piped to sftp-server. russh also hands their bytes to
+    /// `data()`, which must not treat them as shell input.
+    sftp: HashSet<ChannelId>,
 }
 
 const PROMPT: &str = "\x1b[1;32mdemo@yutty-dev\x1b[0m:\x1b[1;34m~\x1b[0m$ ";
@@ -81,11 +106,58 @@ impl server::Handler for Conn {
 
     async fn channel_open_session(
         &mut self,
-        _c: Channel<Msg>,
+        c: Channel<Msg>,
         reply: server::ChannelOpenHandle,
         _s: &mut Session,
     ) -> Result<(), Self::Error> {
+        self.channels.insert(c.id(), c);
         reply.accept().await;
+        Ok(())
+    }
+
+    async fn subsystem_request(&mut self, ch: ChannelId, name: &str, s: &mut Session) -> Result<(), Self::Error> {
+        let (Some(root), Some(binary)) = (self.sftp_root.clone(), sftp_server()) else {
+            s.channel_failure(ch)?;
+            return Ok(());
+        };
+        let Some(channel) = self.channels.remove(&ch).filter(|_| name == "sftp") else {
+            s.channel_failure(ch)?;
+            return Ok(());
+        };
+        let spawned = tokio::process::Command::new(binary)
+            .arg("-d")
+            .arg(root.as_path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn();
+        let mut child = match spawned {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("sftp-server: {e}");
+                s.channel_failure(ch)?;
+                return Ok(());
+            }
+        };
+        s.channel_success(ch)?;
+        self.sftp.insert(ch);
+        eprintln!("sftp session in {}", root.display());
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let (mut rx, mut tx) = tokio::io::split(channel.into_stream());
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let up = async move {
+                let _ = tokio::io::copy(&mut rx, &mut stdin).await;
+            };
+            let down = async move {
+                let _ = tokio::io::copy(&mut stdout, &mut tx).await;
+                let _ = tx.shutdown().await;
+            };
+            tokio::join!(up, down);
+            let _ = child.wait().await;
+        });
         Ok(())
     }
 
@@ -122,6 +194,9 @@ impl server::Handler for Conn {
     }
 
     async fn shell_request(&mut self, ch: ChannelId, s: &mut Session) -> Result<(), Self::Error> {
+        // The scripted shell works through `data()`; an unread channel
+        // object would only queue up a copy of every keystroke.
+        self.channels.remove(&ch);
         s.channel_success(ch)?;
         let hello = format!(
             "Welcome to the Yutty dev server ({}x{}). Type `help`.\r\n{PROMPT}",
@@ -132,6 +207,9 @@ impl server::Handler for Conn {
     }
 
     async fn data(&mut self, ch: ChannelId, data: &[u8], s: &mut Session) -> Result<(), Self::Error> {
+        if self.sftp.contains(&ch) {
+            return Ok(());
+        }
         if self.keys_mode {
             if data == b"q" {
                 self.keys_mode = false;

@@ -202,4 +202,54 @@
     <string name="sync_kind_hosts">主机</string>
     <string name="sync_kind_keys">密钥</string>
     <string name="sync_kind_identities">身份</string>
+
+    <!-- 文件（SFTP） -->
+    <string name="more">更多</string>
+    <string name="channel_transfers">文件传输</string>
+    <string name="files_title">文件</string>
+    <string name="files_subtitle">SFTP</string>
+    <string name="files_subtitle_shared">SFTP · 使用终端的连接</string>
+    <string name="files_stage_opening">正在打开 SFTP…</string>
+    <string name="files_upload">上传</string>
+    <string name="files_download">下载</string>
+    <string name="files_new_folder">新建文件夹</string>
+    <string name="files_rename">重命名</string>
+    <string name="files_delete">删除</string>
+    <string name="files_show_hidden">显示隐藏文件</string>
+    <string name="files_refresh">刷新</string>
+    <string name="files_empty">此文件夹为空</string>
+    <string name="files_delete_title">删除“%1$s”？</string>
+    <string name="files_delete_file">将从服务器上删除该文件，无法撤销。</string>
+    <string name="files_delete_folder">将从服务器上删除该文件夹及其中的全部内容，无法撤销。</string>
+    <string name="files_delete_link">只删除这个链接，它指向的内容不受影响。</string>
+    <string name="files_conflict_title">“%1$s”已存在</string>
+    <string name="files_conflict_body">要替换服务器上的文件吗？上传全部完成后才会替换。</string>
+    <string name="files_conflict_all">其余文件也这样处理</string>
+    <string name="files_replace">替换</string>
+    <string name="files_skip">跳过</string>
+    <string name="files_transfers">传输</string>
+    <plurals name="files_transfers_active">
+        <item quantity="other">%d 项传输进行中</item>
+    </plurals>
+    <string name="files_clear_finished">清除已完成</string>
+    <string name="files_status_queued">等待中</string>
+    <string name="files_status_done">完成</string>
+    <string name="files_status_cancelled">已取消</string>
+    <string name="files_status_skipped">已跳过：保留服务器上的文件</string>
+    <string name="files_error_not_found">文件或文件夹不存在</string>
+    <string name="files_error_permission">没有权限</string>
+    <string name="files_error_exists">该名称已被占用</string>
+    <string name="files_error_network">连接已断开</string>
+    <string name="files_error_other">失败：%1$s</string>
+    <string name="files_notify_downloading">正在下载 %1$s</string>
+    <string name="files_notify_uploading">正在上传 %1$s</string>
+    <plurals name="files_notify_queued">
+        <item quantity="other">还有 %d 项等待</item>
+    </plurals>
+    <plurals name="files_notify_done">
+        <item quantity="other">已传输 %d 个文件</item>
+    </plurals>
+    <plurals name="files_notify_failed">
+        <item quantity="other">%d 项传输失败</item>
+    </plurals>
 </resources>

@@ -9,9 +9,11 @@ use std::time::Duration;
 
 use tokio::runtime::Runtime;
 
+mod sftp;
 mod ssh;
 mod sync;
 mod vault;
+pub use sftp::*;
 pub use ssh::*;
 pub use vault::*;
 
@@ -57,6 +59,17 @@ pub enum FfiError {
     AuthFailed,
     #[error("cancelled")]
     Cancelled,
+    /// A remote file or folder does not exist.
+    #[error("not found")]
+    NotFound,
+    #[error("permission denied")]
+    PermissionDenied,
+    /// The destination name is taken and replacing it was not requested.
+    #[error("already exists")]
+    Exists,
+    /// The remote side refused; `detail` is the server's message.
+    #[error("remote: {detail}")]
+    Remote { detail: String },
     #[error("private key: {detail}")]
     Key { detail: String },
     #[error("storage: {detail}")]

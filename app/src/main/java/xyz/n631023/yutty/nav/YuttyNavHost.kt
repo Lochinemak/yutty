@@ -17,6 +17,7 @@ import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
 import androidx.navigation3.ui.NavDisplay
 import xyz.n631023.yutty.AppGraph
 import xyz.n631023.yutty.dev.DevRoot
+import xyz.n631023.yutty.ui.files.FilesScreen
 import xyz.n631023.yutty.ui.common.EmphasizedAccelerate
 import xyz.n631023.yutty.ui.common.EmphasizedDecelerate
 import xyz.n631023.yutty.ui.common.LocalSharedTransitionScope
@@ -73,6 +74,7 @@ fun YuttyNavHost(graph: AppGraph) {
                         HostListScreen(
                             graph = graph,
                             onOpenSession = { backStack.add(TerminalRoute(it)) },
+                            onOpenFiles = { backStack.add(FilesRoute(it)) },
                             onEdit = { backStack.add(EditHostRoute(it)) },
                             onSettings = { backStack.add(SettingsRoute) },
                             onKeychain = { backStack.add(KeychainRoute) },
@@ -111,6 +113,18 @@ fun YuttyNavHost(graph: AppGraph) {
                             graph = graph,
                             initialSessionId = key.sessionId,
                             onExit = pop,
+                            onOpenFiles = { backStack.add(FilesRoute(it)) },
+                        )
+                    }
+                    entry<FilesRoute> { key ->
+                        FilesScreen(
+                            graph = graph,
+                            sessionId = key.sessionId,
+                            onExit = pop,
+                            onReopen = { id ->
+                                pop()
+                                backStack.add(FilesRoute(id))
+                            },
                         )
                     }
                     entry<SettingsRoute> {

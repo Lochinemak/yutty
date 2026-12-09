@@ -205,4 +205,58 @@
     <string name="sync_kind_hosts">Host</string>
     <string name="sync_kind_keys">Key</string>
     <string name="sync_kind_identities">Identity</string>
+
+    <!-- Files (SFTP) -->
+    <string name="more">More</string>
+    <string name="channel_transfers">File transfers</string>
+    <string name="files_title">Files</string>
+    <string name="files_subtitle">SFTP</string>
+    <string name="files_subtitle_shared">SFTP · on the terminal\'s connection</string>
+    <string name="files_stage_opening">Opening SFTP…</string>
+    <string name="files_upload">Upload</string>
+    <string name="files_download">Download</string>
+    <string name="files_new_folder">New folder</string>
+    <string name="files_rename">Rename</string>
+    <string name="files_delete">Delete</string>
+    <string name="files_show_hidden">Show hidden files</string>
+    <string name="files_refresh">Refresh</string>
+    <string name="files_empty">This folder is empty</string>
+    <string name="files_delete_title">Delete “%1$s”?</string>
+    <string name="files_delete_file">The file is deleted from the server. This cannot be undone.</string>
+    <string name="files_delete_folder">The folder and everything in it are deleted from the server. This cannot be undone.</string>
+    <string name="files_delete_link">Only the link is deleted; what it points to stays.</string>
+    <string name="files_conflict_title">“%1$s” already exists</string>
+    <string name="files_conflict_body">Replace the file on the server? It only changes once the upload has finished.</string>
+    <string name="files_conflict_all">Do this for the rest</string>
+    <string name="files_replace">Replace</string>
+    <string name="files_skip">Skip</string>
+    <string name="files_transfers">Transfers</string>
+    <plurals name="files_transfers_active">
+        <item quantity="one">%d transfer in progress</item>
+        <item quantity="other">%d transfers in progress</item>
+    </plurals>
+    <string name="files_clear_finished">Clear finished</string>
+    <string name="files_status_queued">Waiting</string>
+    <string name="files_status_done">Done</string>
+    <string name="files_status_cancelled">Cancelled</string>
+    <string name="files_status_skipped">Skipped: kept the file on the server</string>
+    <string name="files_error_not_found">No such file or folder</string>
+    <string name="files_error_permission">Permission denied</string>
+    <string name="files_error_exists">That name is already taken</string>
+    <string name="files_error_network">The connection was lost</string>
+    <string name="files_error_other">Failed: %1$s</string>
+    <string name="files_notify_downloading">Downloading %1$s</string>
+    <string name="files_notify_uploading">Uploading %1$s</string>
+    <plurals name="files_notify_queued">
+        <item quantity="one">%d more waiting</item>
+        <item quantity="other">%d more waiting</item>
+    </plurals>
+    <plurals name="files_notify_done">
+        <item quantity="one">%d file transferred</item>
+        <item quantity="other">%d files transferred</item>
+    </plurals>
+    <plurals name="files_notify_failed">
+        <item quantity="one">%d transfer failed</item>
+        <item quantity="other">%d transfers failed</item>
+    </plurals>
 </resources>
