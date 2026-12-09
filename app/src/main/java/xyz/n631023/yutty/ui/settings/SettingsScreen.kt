@@ -55,7 +55,6 @@ import androidx.compose.runtime.setValue
 import xyz.n631023.yutty.ui.common.authenticate
 import xyz.n631023.yutty.ui.common.canLock
 import xyz.n631023.yutty.AppGraph
-import xyz.n631023.yutty.BuildConfig
 import xyz.n631023.yutty.R
 
 class SettingsViewModel(private val graph: AppGraph) : ViewModel() {
@@ -137,14 +136,7 @@ fun SettingsScreen(
             item(key = "divider") { HorizontalDivider(Modifier.padding(top = 16.dp)) }
             item(key = "diag") { Link(stringResource(R.string.settings_diagnostics), onDiagnostics) }
             item(key = "licenses") { Link(stringResource(R.string.settings_licenses), onLicenses) }
-            item(key = "version") {
-                Text(
-                    stringResource(R.string.settings_version, BuildConfig.VERSION_NAME),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(20.dp),
-                )
-            }
+            item(key = "updates") { UpdateSection(graph.updates) }
         }
     }
 }

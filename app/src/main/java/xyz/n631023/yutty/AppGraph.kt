@@ -21,6 +21,7 @@ import xyz.n631023.yutty.data.VaultRepository
 import xyz.n631023.yutty.data.drive.DriveAuth
 import xyz.n631023.yutty.data.VaultKey
 import xyz.n631023.yutty.session.SessionRegistry
+import xyz.n631023.yutty.update.UpdateManager
 
 /** Hand-written dependency container: one per process. */
 class AppGraph(context: Context, scope: CoroutineScope) {
@@ -42,6 +43,7 @@ class AppGraph(context: Context, scope: CoroutineScope) {
     val vaultData: VaultRepository = repository
     val knownHosts = KnownHostsStore(core, scope)
     val recents = RecentConnections(context, scope)
+    val updates = UpdateManager(context, scope, BuildConfig.VERSION_NAME)
     val sync = SyncRepository(
         vault,
         repository,

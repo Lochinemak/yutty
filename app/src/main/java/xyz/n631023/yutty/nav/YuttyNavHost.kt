@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Badge
+import xyz.n631023.yutty.update.UpdateState
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
@@ -99,6 +100,8 @@ fun YuttyNavHost(graph: AppGraph) {
     val terminals by graph.sessions.sessions.collectAsStateWithLifecycle()
     val files by graph.sessions.files.collectAsStateWithLifecycle()
     val open = terminals.size + files.size
+    val update by graph.updates.state.collectAsStateWithLifecycle()
+    val updateReady = update is UpdateState.Available
 
     Scaffold(
         contentWindowInsets = WindowInsets(0),
@@ -114,7 +117,13 @@ fun YuttyNavHost(graph: AppGraph) {
                             selected = t == tab,
                             onClick = { select(t) },
                             icon = {
-                                BadgedBox(badge = { if (t == Tab.Connections && open > 0) Badge { Text(open.toString()) } }) {
+                                BadgedBox(badge = {
+                                    when {
+                                        t == Tab.Connections && open > 0 -> Badge { Text(open.toString()) }
+                                        // A new version is out: a dot on Settings.
+                                        t == Tab.Settings && updateReady -> Badge()
+                                    }
+                                }) {
                                     Icon(HostIcons.ui(t.icon), contentDescription = null, modifier = Modifier.size(24.dp))
                                 }
                             },

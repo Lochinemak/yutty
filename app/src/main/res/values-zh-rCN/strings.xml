@@ -415,4 +415,26 @@
     <string name="connections_no_match">没有匹配的已保存主机。输入 ssh user@host -p 端口 可直接连接。</string>
     <string name="connections_need_user">写上用户名才能连接：user@host</string>
     <string name="connections_quick">连接到这台服务器</string>
+    <string name="updates_title">应用更新</string>
+    <string name="updates_check">检查更新</string>
+    <string name="updates_checking">正在检查 GitHub Releases…</string>
+    <string name="updates_up_to_date">已是最新版本（%1$s 检查）</string>
+    <string name="updates_available">有新版本 %1$s</string>
+    <string name="updates_download">下载并安装</string>
+    <string name="updates_downloading">正在下载 %1$s… %2$s / %3$s</string>
+    <string name="updates_cancel">取消</string>
+    <string name="updates_permission">要安装更新，请允许 Yutty 安装应用，然后返回这里。</string>
+    <string name="updates_permission_open">去允许</string>
+    <string name="updates_installing">正在安装 %1$s…请在系统对话框中确认。</string>
+    <string name="updates_installing_continue">继续安装</string>
+    <string name="updates_failed_check">检查更新失败：%1$s</string>
+    <string name="updates_failed_download">下载失败：%1$s</string>
+    <string name="updates_failed_corrupt">下载的文件已损坏：与发布的校验和不符。</string>
+    <string name="updates_failed_signature">当前安装的 Yutty 签名不同（可能是开发版），无法直接更新。请到发布页下载后自行安装。</string>
+    <string name="updates_failed_install">安装失败：%1$s</string>
+    <string name="updates_no_apk">这个版本没有可下载的 APK。</string>
+    <string name="updates_retry">重试</string>
+    <string name="updates_open_page">打开发布页面</string>
+    <string name="updates_auto">自动检查更新</string>
+    <string name="updates_auto_hint">每天一次，在打开 Yutty 时</string>
 </resources>

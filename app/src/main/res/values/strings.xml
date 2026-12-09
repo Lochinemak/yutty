@@ -425,4 +425,26 @@
     <string name="connections_no_match">No saved host matches. Type ssh user@host -p port to connect directly.</string>
     <string name="connections_need_user">Add a username to connect: user@host</string>
     <string name="connections_quick">Connect to this server</string>
+    <string name="updates_title">App updates</string>
+    <string name="updates_check">Check for updates</string>
+    <string name="updates_checking">Checking GitHub Releases…</string>
+    <string name="updates_up_to_date">You have the latest version (checked at %1$s)</string>
+    <string name="updates_available">Version %1$s is available</string>
+    <string name="updates_download">Download and install</string>
+    <string name="updates_downloading">Downloading %1$s… %2$s of %3$s</string>
+    <string name="updates_cancel">Cancel</string>
+    <string name="updates_permission">To install the update, allow Yutty to install apps, then come back.</string>
+    <string name="updates_permission_open">Allow</string>
+    <string name="updates_installing">Installing %1$s… Confirm in the system dialog.</string>
+    <string name="updates_installing_continue">Continue installing</string>
+    <string name="updates_failed_check">Could not check for updates: %1$s</string>
+    <string name="updates_failed_download">Download failed: %1$s</string>
+    <string name="updates_failed_corrupt">The download is damaged: it does not match the published checksum.</string>
+    <string name="updates_failed_signature">This copy of Yutty is signed with a different key (a development build?), so it cannot be updated in place. Download the release and install it yourself.</string>
+    <string name="updates_failed_install">Install failed: %1$s</string>
+    <string name="updates_no_apk">This release has no APK to download.</string>
+    <string name="updates_retry">Retry</string>
+    <string name="updates_open_page">Open releases page</string>
+    <string name="updates_auto">Check automatically</string>
+    <string name="updates_auto_hint">Once a day, when Yutty starts</string>
 </resources>
