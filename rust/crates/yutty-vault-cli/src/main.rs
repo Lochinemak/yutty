@@ -177,6 +177,8 @@ fn host_edit(r: &Value) -> Result<Value, CrdtError> {
                 Some((source, color))
             }
         },
+        direct_proxy: i.get("directProxy").and_then(Value::as_bool).unwrap_or(false),
+        startup_command: s("startupCommand"),
     };
     let now = r.get("now").and_then(Value::as_i64).unwrap_or(1);
     let new_id = r.get("newId").and_then(Value::as_str).unwrap_or("new-host");

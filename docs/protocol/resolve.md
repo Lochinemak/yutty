@@ -223,7 +223,10 @@ a connection uses, and when it is refused, is decided here and in §9.
   (`:305-308`). "Has" means the key is present with any value, `""` and
   `null` included: the desktop tests `!== undefined`.
 * A host with `directProxy === true` drops every proxy, whether its own,
-  inherited from a group, or the global default (`:323`).
+  inherited from a group, or the global default (`:323`). A group with
+  `directProxy === true` likewise clears any parent group's proxy and is
+  inherited by hosts that do not set their own proxy or `directProxy: false`,
+  suppressing the global default for those hosts as well.
 * Otherwise, when there is still no proxy, the global default
   `settings.defaultProxyProfileId` applies. The value is trimmed, and `""`
   means none (`domain/groupConfig.ts:324-327`,

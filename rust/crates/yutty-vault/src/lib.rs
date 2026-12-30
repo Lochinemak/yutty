@@ -7,6 +7,7 @@ pub mod host_icon;
 pub mod hosts;
 pub mod json;
 pub mod keys;
+pub mod openssh;
 pub mod replica;
 pub mod resolve;
 pub mod s3;

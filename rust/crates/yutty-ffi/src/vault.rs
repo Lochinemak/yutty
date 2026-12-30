@@ -43,6 +43,8 @@ pub struct HostRecord {
     /// Terminal encoding: `utf-8` or `gb18030` (from the host's charset).
     pub encoding: String,
     pub icon: HostIcon,
+    pub direct_proxy: bool,
+    pub startup_command: Option<String>,
 }
 
 /// Where a host's icon comes from, as the editor offers it.
@@ -271,6 +273,8 @@ pub struct HostInput {
     pub credential: CredentialChoice,
     /// `None` leaves the icon as it is.
     pub icon: Option<IconChoice>,
+    pub direct_proxy: bool,
+    pub startup_command: Option<String>,
 }
 
 #[derive(uniffi::Object)]
@@ -296,6 +300,7 @@ pub(crate) struct HostCredentials {
     pub password: Option<Zeroizing<String>>,
     pub private_key: Option<Zeroizing<String>>,
     pub passphrase: Option<Zeroizing<String>>,
+    pub startup_command: Option<String>,
 }
 
 #[uniffi::export]
@@ -350,6 +355,8 @@ impl Vault {
                 password_elsewhere: h.password_elsewhere,
                 encoding: h.encoding.to_string(),
                 icon: host_icon(h.appearance),
+                direct_proxy: h.direct_proxy,
+                startup_command: h.startup_command,
             })
             .collect()
     }
@@ -372,6 +379,8 @@ impl Vault {
                 CredentialChoice::Identity { id } => VaultCredential::Identity(id),
             },
             icon: input.icon.map(icon_choice),
+            direct_proxy: input.direct_proxy,
+            startup_command: input.startup_command,
         };
         let now = now_ms();
         self.update(|r| {
@@ -394,6 +403,11 @@ impl Vault {
 
     pub fn delete_host(&self, id: String) -> Result<(), FfiError> {
         self.apply(|s| Ok(hosts::delete_host(s, &id)))
+    }
+
+    /// Exports all SSH hosts in the vault as a standalone OpenSSH config file.
+    pub fn export_openssh_config(&self) -> String {
+        self.with_state(yutty_vault::openssh::export_openssh_config)
     }
 
     pub fn keys(&self) -> Vec<KeyRecord> {
@@ -574,6 +588,7 @@ fn host_credentials(r: resolve::Resolved, jump: Option<String>) -> Result<HostCr
         private_key: r.private_key.map(Zeroizing::new),
         passphrase: r.passphrase.map(Zeroizing::new),
         keepalive: r.keepalive_from_vault.then_some((r.keepalive_interval, r.keepalive_count_max)),
+        startup_command: r.startup_command,
     })
 }
 
@@ -613,6 +628,8 @@ mod tests {
             password: pw,
             credential: CredentialChoice::Manual,
             icon: None,
+            direct_proxy: false,
+            startup_command: None,
         }
     }
 

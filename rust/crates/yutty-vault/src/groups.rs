@@ -10,8 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value, json};
 
 use crate::crdt::materialize::{materialize_entities, materialize_strings};
-use crate::crdt::model::{Addr, State, winner_value};
+use crate::crdt::model::{Addr, CrdtError, State, winner_value};
 use crate::crdt::Mutation;
+use crate::hosts::{entity, next_position};
+use crate::resolve::{by_id, str_of, valid_port};
 
 /// One group of the tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,6 +280,200 @@ pub fn move_group(
     Ok((to, out))
 }
 
+/// SSH-relevant defaults saved on one `groupConfigs` entry (not folded with
+/// ancestor groups — what this group itself overrides).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupDefaultsView {
+    pub path: String,
+    pub username: Option<String>,
+    pub port: Option<u16>,
+    pub identity_id: Option<String>,
+    pub direct_proxy: bool,
+    /// Read-only display of a proxy configured on this group on desktop.
+    pub proxy: Option<String>,
+    pub startup_command: Option<String>,
+}
+
+/// Edits to one group's SSH defaults. Unknown / desktop-only fields on the
+/// group config are left untouched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupDefaultsInput {
+    pub username: Option<String>,
+    pub port: Option<u16>,
+    pub identity_id: Option<String>,
+    pub direct_proxy: bool,
+    pub startup_command: Option<String>,
+}
+
+pub fn group_defaults_view(state: &State, path: &str) -> GroupDefaultsView {
+    let Some(row) = entity(state, "groupConfigs", path) else {
+        return GroupDefaultsView {
+            path: path.to_string(),
+            username: None,
+            port: None,
+            identity_id: None,
+            direct_proxy: false,
+            proxy: None,
+            startup_command: None,
+        };
+    };
+    let snapshot = crate::crdt::materialize_payload(state, 0).unwrap_or_default();
+    let direct_proxy = row.get("directProxy") == Some(&Value::Bool(true));
+    let proxy = if direct_proxy { None } else { group_proxy_note(&snapshot, &row) };
+    GroupDefaultsView {
+        path: path.to_string(),
+        username: str_of(&row, "username").map(str::trim).filter(|s| !s.is_empty()).map(String::from),
+        port: valid_port(row.get("port")),
+        identity_id: str_of(&row, "identityId").map(str::trim).filter(|s| !s.is_empty()).map(String::from),
+        direct_proxy,
+        proxy,
+        startup_command: str_of(&row, "startupCommand").map(str::trim).filter(|s| !s.is_empty()).map(String::from),
+    }
+}
+
+fn group_proxy_note(snapshot: &Map<String, Value>, row: &Map<String, Value>) -> Option<String> {
+    if let Some(id) = str_of(row, "proxyProfileId").map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(
+            by_id(snapshot, "proxyProfiles", id)
+                .and_then(|p| str_of(p, "label").filter(|l| !l.trim().is_empty()))
+                .unwrap_or("missing")
+                .to_string(),
+        );
+    }
+    let c = row.get("proxyConfig").and_then(Value::as_object)?;
+    let kind = match str_of(c, "type") {
+        Some("command") => return Some("command".into()),
+        Some("http") => "HTTP",
+        Some("socks5") => "SOCKS5",
+        _ => return None,
+    };
+    let host = str_of(c, "host").map(str::trim).unwrap_or("");
+    let port = valid_port(c.get("port")).map(|p| p.to_string()).unwrap_or_else(|| "?".into());
+    Some(format!("{kind} {host}:{port}"))
+}
+
+/// Writes per-field changes to `groupConfigs[path]`, creating the entry only
+/// when needed and preserving every desktop-only field.
+pub fn save_group_defaults(
+    state: &State,
+    path: &str,
+    input: &GroupDefaultsInput,
+) -> Result<Vec<Mutation>, CrdtError> {
+    let path = path.trim();
+    if path.is_empty() {
+        return Err(CrdtError::Mutation("group path is empty".into()));
+    }
+    let identity_id = input.identity_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    if let Some(id) = &identity_id
+        && entity(state, "identities", id).is_none()
+    {
+        return Err(CrdtError::Mutation(format!("identities/{id} does not exist")));
+    }
+    let username = if identity_id.is_some() {
+        None
+    } else {
+        input.username.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from)
+    };
+    let port = input.port.filter(|&p| p >= 1);
+    let startup_command = input
+        .startup_command
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let Some(current) = entity(state, "groupConfigs", path) else {
+        if username.is_none() && port.is_none() && identity_id.is_none() && !input.direct_proxy && startup_command.is_none() {
+            return Ok(Vec::new());
+        }
+        let mut value = Map::new();
+        value.insert("id".into(), json!(path));
+        value.insert("path".into(), json!(path));
+        if let Some(id) = identity_id {
+            value.insert("identityId".into(), json!(id));
+        }
+        if let Some(u) = username {
+            value.insert("username".into(), json!(u));
+        }
+        if let Some(p) = port {
+            value.insert("port".into(), json!(p));
+        }
+        if input.direct_proxy {
+            value.insert("directProxy".into(), json!(true));
+        }
+        if let Some(cmd) = startup_command {
+            value.insert("startupCommand".into(), json!(cmd));
+        }
+        let position = next_position(state, "groupConfigs");
+        return Ok(vec![Mutation::EntityUpsert {
+            collection: "groupConfigs".into(),
+            entity_id: path.into(),
+            value,
+            position: Some(position),
+        }]);
+    };
+
+    let shown = group_defaults_view(state, path);
+    let mut out = Vec::new();
+    let set = |out: &mut Vec<Mutation>, field: &str, value: Value| {
+        out.push(Mutation::EntityFieldSet {
+            collection: "groupConfigs".into(),
+            entity_id: path.into(),
+            field: field.into(),
+            value,
+        });
+    };
+    let del = |out: &mut Vec<Mutation>, field: &str| {
+        if current.contains_key(field) {
+            out.push(Mutation::EntityFieldDelete {
+                collection: "groupConfigs".into(),
+                entity_id: path.into(),
+                field: field.into(),
+            });
+        }
+    };
+
+    if identity_id != shown.identity_id {
+        match &identity_id {
+            Some(id) => {
+                set(&mut out, "identityId", json!(id));
+                for k in ["username", "password", "savePassword", "authMethod", "identityFileId", "identityFilePaths"] {
+                    del(&mut out, k);
+                }
+            }
+            None => del(&mut out, "identityId"),
+        }
+    }
+    if identity_id.is_none() && username != shown.username {
+        match &username {
+            Some(u) => set(&mut out, "username", json!(u)),
+            None => del(&mut out, "username"),
+        }
+    }
+    if port != shown.port {
+        match port {
+            Some(p) => set(&mut out, "port", json!(p)),
+            None => del(&mut out, "port"),
+        }
+    }
+    if input.direct_proxy != shown.direct_proxy {
+        if input.direct_proxy {
+            set(&mut out, "directProxy", json!(true));
+            del(&mut out, "proxyProfileId");
+            del(&mut out, "proxyConfig");
+        } else {
+            del(&mut out, "directProxy");
+        }
+    }
+    if startup_command != shown.startup_command {
+        match &startup_command {
+            Some(cmd) => set(&mut out, "startupCommand", json!(cmd)),
+            None => del(&mut out, "startupCommand"),
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,5 +589,75 @@ mod tests {
         let h3 = p["hosts"].as_array().unwrap().iter().find(|h| h["id"] == "h3").unwrap();
         assert_eq!(h3["group"], "ssh/x");
         assert_eq!(p["customGroups"], json!(["prod", "prod/web", "lab"]));
+    }
+
+    #[test]
+    fn group_defaults_preserve_desktop_fields_and_suppress_noops() {
+        let s = apply_batch(
+            &state(),
+            "dev",
+            1_500,
+            &[Mutation::EntityUpsert {
+                collection: "identities".into(),
+                entity_id: "i1".into(),
+                value: json!({"id": "i1", "label": "Ops", "username": "ops"}).as_object().unwrap().clone(),
+                position: Some(json!(0)),
+            }],
+        )
+        .unwrap();
+
+        // Empty save on a group without a config writes nothing.
+        let empty = GroupDefaultsInput {
+            username: None,
+            port: None,
+            identity_id: None,
+            direct_proxy: false,
+            startup_command: None,
+        };
+        assert!(save_group_defaults(&s, "lab", &empty).unwrap().is_empty());
+
+        // Edit prod/web: keeps desktop-only `order: 2000`.
+        let edit = GroupDefaultsInput {
+            username: Some("deploy".into()),
+            port: Some(2222),
+            identity_id: None,
+            direct_proxy: true,
+            startup_command: Some("tmux attach || tmux".into()),
+        };
+        let ms = save_group_defaults(&s, "prod/web", &edit).unwrap();
+        let s2 = apply_batch(&s, "dev", 2_000, &ms).unwrap();
+        // Same input again writes nothing.
+        assert!(save_group_defaults(&s2, "prod/web", &edit).unwrap().is_empty());
+        let p = materialize_payload(&s2, 0).unwrap();
+        assert_eq!(
+            p["groupConfigs"][0],
+            json!({
+                "path": "prod/web",
+                "order": 2000,
+                "username": "deploy",
+                "port": 2222,
+                "directProxy": true,
+                "startupCommand": "tmux attach || tmux"
+            })
+        );
+        let view = group_defaults_view(&s2, "prod/web");
+        assert!(view.direct_proxy);
+        assert_eq!(view.port, Some(2222));
+        assert_eq!(view.startup_command.as_deref(), Some("tmux attach || tmux"));
+
+        // Switching to an identity drops manual username on the group.
+        let with_id = GroupDefaultsInput {
+            username: Some("ignored".into()),
+            port: Some(2222),
+            identity_id: Some("i1".into()),
+            direct_proxy: true,
+            startup_command: None,
+        };
+        let ms = save_group_defaults(&s2, "prod/web", &with_id).unwrap();
+        let s3 = apply_batch(&s2, "dev", 3_000, &ms).unwrap();
+        let view3 = group_defaults_view(&s3, "prod/web");
+        assert_eq!(view3.identity_id.as_deref(), Some("i1"));
+        assert_eq!(view3.username, None);
+        assert_eq!(view3.startup_command, None);
     }
 }

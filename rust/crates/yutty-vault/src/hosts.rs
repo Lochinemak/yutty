@@ -41,6 +41,10 @@ pub struct HostView {
     pub encoding: &'static str,
     /// The icon: OS (detected or picked), glyph and colour.
     pub appearance: crate::host_icon::Appearance,
+    /// Host-level `Direct (no proxy)` override.
+    pub direct_proxy: bool,
+    /// Host-level startup command (not folded from group).
+    pub startup_command: Option<String>,
 }
 
 /// The desktop's reading of a `charset`: GB18030 and its subsets, UTF-8, or
@@ -90,6 +94,8 @@ fn view(o: &Map<String, Value>) -> Option<HostView> {
         proxy: None,
         encoding: "utf-8",
         appearance: crate::host_icon::appearance(o),
+        direct_proxy: o.get("directProxy") == Some(&Value::Bool(true)),
+        startup_command: s(o, "startupCommand").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()),
         id,
     })
 }
@@ -177,6 +183,10 @@ pub struct HostInput {
     pub credential: Credential,
     /// The icon choice; `None` leaves the icon fields alone.
     pub icon: Option<(crate::host_icon::IconSource, crate::host_icon::IconColor)>,
+    /// Host-level `Direct (no proxy)` override.
+    pub direct_proxy: bool,
+    /// Host-level startup command; `None`/blank clears it when changed.
+    pub startup_command: Option<String>,
 }
 
 /// Fields that make up a host's sign-in; writing any of them also marks
@@ -192,6 +202,12 @@ fn must_exist(state: &State, collection: &str, id: &str) -> Result<Map<String, V
 /// fields whose shown value changed.
 pub fn host_mutations(state: &State, input: &HostInput, new_id: &str, now_ms: i64) -> Result<(String, Vec<Mutation>), CrdtError> {
     let group = input.group.clone().filter(|g| !g.trim().is_empty());
+    let startup_command = input
+        .startup_command
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(String::from);
     // What the credential choice implies for the plain fields.
     let mut username = input.username.clone();
     let mut auth_method = input.auth_method.clone();
@@ -240,6 +256,12 @@ pub fn host_mutations(state: &State, input: &HostInput, new_id: &str, now_ms: i6
         }
         if let Some((source, color)) = &input.icon {
             crate::host_icon::insert_appearance(&mut v, source, color)?;
+        }
+        if input.direct_proxy {
+            v.insert("directProxy".into(), json!(true));
+        }
+        if let Some(cmd) = &startup_command {
+            v.insert("startupCommand".into(), json!(cmd));
         }
         let position = next_position(state, "hosts");
         let m = Mutation::EntityUpsert { collection: "hosts".into(), entity_id: new_id.into(), value: v, position: Some(position) };
@@ -314,6 +336,19 @@ pub fn host_mutations(state: &State, input: &HostInput, new_id: &str, now_ms: i6
     if let Some((source, color)) = &input.icon {
         out.extend(crate::host_icon::appearance_mutations(id, &current, source, color)?);
     }
+    if input.direct_proxy != shown.direct_proxy {
+        if input.direct_proxy {
+            set(&mut out, "directProxy", json!(true));
+        } else {
+            del(&mut out, "directProxy");
+        }
+    }
+    if startup_command != shown.startup_command {
+        match &startup_command {
+            Some(cmd) => set(&mut out, "startupCommand", json!(cmd)),
+            None => del(&mut out, "startupCommand"),
+        }
+    }
     let touches_sign_in = out.iter().any(|m| match m {
         Mutation::EntityFieldSet { field, .. } | Mutation::EntityFieldDelete { field, .. } => SIGN_IN.contains(&field.as_str()),
         _ => false,
@@ -358,6 +393,8 @@ mod tests {
             password: PasswordChange::Set("pw".into()),
             credential: Credential::Manual,
             icon: None,
+            direct_proxy: false,
+            startup_command: None,
         }
     }
 
@@ -396,8 +433,25 @@ mod tests {
         assert_eq!(p["hosts"][0], json!({"id": "d1", "label": "Renamed", "hostname": "h", "username": "u", "tags": ["x"],
             "os": "linux", "fontSize": 13, "proxyConfig": {"type": "socks5"}, "password": "enc:v1:abc"}));
 
+        // Toggle directProxy and set startupCommand on the host; clearing removes them cleanly.
+        edit.direct_proxy = true;
+        edit.startup_command = Some("  tmux attach  ".into());
+        let (_, ms) = host_mutations(&s, &edit, "", 7).unwrap();
+        let s = apply_batch(&s, "yut", 7, &ms).unwrap();
+        let v = host_views(&s);
+        assert!(v[0].direct_proxy);
+        assert_eq!(v[0].startup_command.as_deref(), Some("tmux attach"));
+        // Unchanged save is a no-op.
+        assert!(host_mutations(&s, &edit, "", 8).unwrap().1.is_empty());
+        edit.direct_proxy = false;
+        edit.startup_command = None;
+        let (_, ms) = host_mutations(&s, &edit, "", 9).unwrap();
+        let s = apply_batch(&s, "yut", 9, &ms).unwrap();
+        let v = host_views(&s);
+        assert!(!v[0].direct_proxy && v[0].startup_command.is_none());
+
         // Deleting is a tombstone; deleting again is nothing.
-        let s = apply_batch(&s, "yut", 7, &delete_host(&s, "d1")).unwrap();
+        let s = apply_batch(&s, "yut", 10, &delete_host(&s, "d1")).unwrap();
         assert!(delete_host(&s, "d1").is_empty());
         assert_eq!(host_views(&s).len(), 1);
     }

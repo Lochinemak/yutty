@@ -1,9 +1,29 @@
 //! Host groups: the tree, and renaming or moving a group.
 
-use yutty_vault::groups::{self, GroupProblem};
+use yutty_vault::groups::{self, GroupDefaultsInput as VaultGroupDefaultsInput, GroupProblem};
 
 use crate::FfiError;
 use crate::vault::Vault;
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct GroupDefaultsRecord {
+    pub path: String,
+    pub username: Option<String>,
+    pub port: Option<u16>,
+    pub identity_id: Option<String>,
+    pub direct_proxy: bool,
+    pub proxy: Option<String>,
+    pub startup_command: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct GroupDefaultsInput {
+    pub username: Option<String>,
+    pub port: Option<u16>,
+    pub identity_id: Option<String>,
+    pub direct_proxy: bool,
+    pub startup_command: Option<String>,
+}
 
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct GroupRecord {
@@ -68,5 +88,32 @@ impl Vault {
             Ok(ms)
         })?;
         Ok(to)
+    }
+
+    /// SSH defaults configured directly on `path`.
+    pub fn group_defaults(&self, path: String) -> GroupDefaultsRecord {
+        let d = self.with_state(|s| groups::group_defaults_view(s, &path));
+        GroupDefaultsRecord {
+            path: d.path,
+            username: d.username,
+            port: d.port,
+            identity_id: d.identity_id,
+            direct_proxy: d.direct_proxy,
+            proxy: d.proxy,
+            startup_command: d.startup_command,
+        }
+    }
+
+    /// Saves per-field edits to a group's SSH defaults, leaving desktop-only
+    /// fields untouched.
+    pub fn save_group_defaults(&self, path: String, input: GroupDefaultsInput) -> Result<(), FfiError> {
+        let input = VaultGroupDefaultsInput {
+            username: input.username,
+            port: input.port,
+            identity_id: input.identity_id,
+            direct_proxy: input.direct_proxy,
+            startup_command: input.startup_command,
+        };
+        self.apply(|s| groups::save_group_defaults(s, &path, &input))
     }
 }

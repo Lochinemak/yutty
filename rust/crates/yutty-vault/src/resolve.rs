@@ -15,7 +15,7 @@ const CRED: [&str; 6] = ["username", "password", "savePassword", "authMethod", "
 
 /// Fields a host can take from its group, in the order the desktop applies
 /// them (`password` before `savePassword` matters). SSH-relevant subset.
-const INHERIT: [&str; 20] = [
+const INHERIT: [&str; 21] = [
     "username",
     "password",
     "savePassword",
@@ -28,6 +28,7 @@ const INHERIT: [&str; 20] = [
     "agentForwarding",
     "proxyProfileId",
     "proxyConfig",
+    "directProxy",
     "hostChain",
     "startupCommand",
     "legacyAlgorithms",
@@ -66,6 +67,8 @@ pub struct Resolved {
     pub keepalive_from_vault: bool,
     /// No username, password or key: the desktop asks before dialing.
     pub needs_credentials: bool,
+    /// Optional command to send automatically after the shell opens.
+    pub startup_command: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -195,15 +198,26 @@ fn group_defaults(group: &str, configs: &[Obj]) -> Obj {
             }
             m.remove("identityId");
         }
+        let group_direct = c.get("directProxy") == Some(&Value::Bool(true));
+        if group_direct {
+            m.remove("proxyProfileId");
+            m.remove("proxyConfig");
+            m.insert("directProxy".into(), Value::Bool(true));
+        }
         for (k, v) in c {
-            if k == "path" || k == "notes" {
+            if k == "path" || k == "notes" || k == "directProxy" {
+                continue;
+            }
+            if group_direct && (k == "proxyProfileId" || k == "proxyConfig") {
                 continue;
             }
             if k == "proxyProfileId" {
                 m.remove("proxyConfig");
+                m.remove("directProxy");
             }
             if k == "proxyConfig" {
                 m.remove("proxyProfileId");
+                m.remove("directProxy");
             }
             m.insert(k.clone(), v.clone());
         }
@@ -242,13 +256,18 @@ fn overlay(h: &Obj, d: &Obj, snapshot: &Obj) -> Obj {
         if k == "proxyConfig" && h.contains_key("proxyProfileId") {
             continue;
         }
+        if k == "directProxy"
+            && (dv != &Value::Bool(true) || truthy(h.get("proxyProfileId")) || h.contains_key("proxyConfig"))
+        {
+            continue;
+        }
         let host_unset = if k == "identityId" { matches!(h.get(k), None | Some(Value::Null)) } else { is_unset(h.get(k)) };
         if host_unset {
             e.insert(k.into(), dv.clone());
         }
     }
 
-    if h.get("directProxy") == Some(&Value::Bool(true)) {
+    if e.get("directProxy") == Some(&Value::Bool(true)) {
         e.remove("proxyProfileId");
         e.remove("proxyConfig");
     } else if !truthy(e.get("proxyProfileId")) && !truthy(e.get("proxyConfig")) {
@@ -421,6 +440,11 @@ fn auth(snapshot: &Obj, e: &Obj) -> Resolved {
     };
     let clamp = |v: f64| if v.is_finite() && v > 0.0 { v.min(u32::MAX as f64) as u32 } else { 0 };
 
+    let startup_command = str_of(&e, "startupCommand")
+        .map(js_trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
     Resolved {
         hostname: str_of(&e, "hostname").unwrap_or("").to_string(),
         port,
@@ -434,6 +458,7 @@ fn auth(snapshot: &Obj, e: &Obj) -> Resolved {
         keepalive_count_max: clamp(kc),
         keepalive_from_vault,
         needs_credentials,
+        startup_command,
     }
 }
 
@@ -755,5 +780,37 @@ mod tests {
         assert_eq!(resolve(&s, "a").unwrap().hostname, "10.0.0.1");
         // U+0085 is whitespace to Rust but not to JavaScript.
         assert_eq!(resolve(&s, "b").unwrap().hostname, "x\u{85}y");
+    }
+
+    #[test]
+    fn group_direct_proxy_overrides_parent_and_global_default_unless_overridden() {
+        let s = snap(json!({
+            "hosts": [
+                {"id": "in_direct", "hostname": "h1", "username": "u", "group": "Direct"},
+                {"id": "child_direct", "hostname": "h2", "username": "u", "group": "Proxied/Direct"},
+                {"id": "child_proxied", "hostname": "h3", "username": "u", "group": "Direct/Proxied"},
+                {"id": "host_override_proxy", "hostname": "h4", "username": "u", "group": "Direct", "proxyProfileId": "p1"},
+                {"id": "host_override_false", "hostname": "h5", "username": "u", "group": "Direct", "directProxy": false},
+                {"id": "copresent_direct", "hostname": "h6", "username": "u", "group": "CoPresent"}
+            ],
+            "groupConfigs": [
+                {"path": "Direct", "directProxy": true},
+                {"path": "Proxied", "proxyProfileId": "p1"},
+                {"path": "Proxied/Direct", "directProxy": true},
+                {"path": "Direct/Proxied", "proxyProfileId": "p1"},
+                {"path": "CoPresent", "directProxy": true, "proxyProfileId": "p1"}
+            ],
+            "proxyProfiles": [
+                {"id": "p1", "label": "P1", "config": {"type": "socks5", "host": "127.0.0.1", "port": 1080}},
+                {"id": "global", "label": "G", "config": {"type": "http", "host": "127.0.0.1", "port": 8080}}
+            ],
+            "settings": {"defaultProxyProfileId": "global"}
+        }));
+        assert_eq!(route(&s, "in_direct").unwrap().proxy, None);
+        assert_eq!(route(&s, "child_direct").unwrap().proxy, None);
+        assert_eq!(route(&s, "child_proxied").unwrap().proxy.unwrap().port, 1080);
+        assert_eq!(route(&s, "host_override_proxy").unwrap().proxy.unwrap().port, 1080);
+        assert_eq!(route(&s, "host_override_false").unwrap().proxy.unwrap().port, 8080);
+        assert_eq!(route(&s, "copresent_direct").unwrap().proxy, None);
     }
 }

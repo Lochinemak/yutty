@@ -179,7 +179,7 @@ impl Core {
             rows: request.rows,
             env: request.env.into_iter().map(|e| (e.name, e.value)).collect(),
         };
-        self.open_shell(Route { hops: vec![spec], proxy: None }, shell, prompts).await
+        self.open_shell(Route { hops: vec![spec], proxy: None, startup_command: None }, shell, prompts).await
     }
 
     /// Connects to a saved host. Address, username and saved secrets are
@@ -232,7 +232,7 @@ impl Core {
             env: options.env.into_iter().map(|e| (e.name, e.value)).collect(),
         })
         .map_err(io)?;
-        Ok(Arc::new(SshSession { backend: Backend::Local(shell) }))
+        Ok(Arc::new(SshSession { backend: Backend::Local(shell), startup_command: None }))
     }
 
     pub fn known_hosts(&self) -> Vec<KnownHostRecord> {
@@ -265,12 +265,14 @@ impl Core {
 pub(crate) struct Route {
     pub hops: Vec<ConnectSpec>,
     pub proxy: Option<ProxySpec>,
+    pub startup_command: Option<String>,
 }
 
 /// Address, user, auth method, saved secrets and keepalive of a saved
 /// host and of every jump host before it, and the proxy to dial through.
 pub(crate) fn host_route(vault: &Vault, host_id: &str, keepalive_secs: u32, keepalive_max: u32) -> Result<Route, FfiError> {
     let r = vault.route(host_id)?;
+    let startup_command = r.hops.last().and_then(|h| h.startup_command.clone());
     Ok(Route {
         hops: r.hops.into_iter().map(|c| hop_spec(c, keepalive_secs, keepalive_max)).collect(),
         proxy: r.proxy.map(|p| ProxySpec {
@@ -283,6 +285,7 @@ pub(crate) fn host_route(vault: &Vault, host_id: &str, keepalive_secs: u32, keep
             username: p.username,
             password: p.password.map(Zeroizing::new),
         }),
+        startup_command,
     })
 }
 
@@ -333,11 +336,12 @@ impl Core {
         shell: ShellSpec,
         prompts: Arc<dyn Prompts>,
     ) -> Result<Arc<SshSession>, FfiError> {
+        let startup_command = route.startup_command.clone();
         let (conn, prompts) = self.connection(route, prompts).await?;
         prompts.stage(ConnectStage::OpeningShell);
         let shell = on_runtime(async move { conn.open_shell(&shell).await }).await?;
         prompts.stage(ConnectStage::Ready);
-        Ok(Arc::new(SshSession { backend: Backend::Ssh(shell) }))
+        Ok(Arc::new(SshSession { backend: Backend::Ssh(shell), startup_command }))
     }
 }
 
@@ -345,6 +349,7 @@ impl Core {
 #[derive(uniffi::Object)]
 pub struct SshSession {
     backend: Backend,
+    startup_command: Option<String>,
 }
 
 enum Backend {
@@ -363,6 +368,11 @@ impl SshSession {
 
 #[uniffi::export]
 impl SshSession {
+    /// Optional startup command inherited from the host or its group.
+    pub fn startup_command(&self) -> Option<String> {
+        self.startup_command.clone()
+    }
+
     /// Next output event. Runs on the caller's executor: the underlying
     /// queue is runtime-agnostic, so there is no thread hop per chunk.
     pub async fn read(&self) -> SessionEvent {
