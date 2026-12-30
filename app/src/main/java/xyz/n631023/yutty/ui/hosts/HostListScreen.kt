@@ -51,7 +51,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
@@ -210,6 +213,24 @@ fun HostListScreen(
     val actions = rememberHostActions(graph, snackbar, onOpenSession, onOpenFiles)
     // The one group whose edit button is showing, if any.
     var revealedGroup by rememberSaveable { mutableStateOf<String?>(null) }
+    var menu by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val exportConfig = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val ok = runCatching {
+                    val content = graph.vaultData.exportOpenSshConfig()
+                    kotlinx.coroutines.withContext(Dispatchers.IO) {
+                        context.contentResolver.openOutputStream(uri)?.use { it.write(content.toByteArray(Charsets.UTF_8)) }
+                            ?: error("could not open file")
+                    }
+                }.isSuccess
+                snackbar.showSnackbar(
+                    resources.getString(if (ok) R.string.hosts_export_openssh_done else R.string.hosts_export_openssh_failed),
+                )
+            }
+        }
+    }
 
     Scaffold(
         modifier = Modifier.nestedScroll(scroll.nestedScrollConnection),
@@ -239,6 +260,20 @@ fun HostListScreen(
                     } else {
                         IconButton(onClick = { searchOpen = true }) {
                             Icon(Icons.Filled.Search, contentDescription = stringResource(R.string.hosts_search))
+                        }
+                        Box {
+                            IconButton(onClick = { menu = true }) {
+                                Icon(Icons.Filled.MoreVert, contentDescription = stringResource(R.string.more))
+                            }
+                            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.hosts_export_openssh)) },
+                                    onClick = {
+                                        menu = false
+                                        exportConfig.launch("ssh_config")
+                                    },
+                                )
+                            }
                         }
                     }
                 },

@@ -105,6 +105,8 @@ fun messageFor(reason: String?, detail: String?): SyncMessage.Res = when (reason
     "rollback" -> SyncMessage.Res(R.string.sync_error_rollback)
     "selfcheck" -> SyncMessage.Res(R.string.sync_error_selfcheck, detail)
     "noFile" -> SyncMessage.Res(R.string.sync_error_gone)
+    "locked" -> SyncMessage.Res(R.string.sync_error_locked)
+    "precondition" -> SyncMessage.Res(R.string.sync_error_precondition)
     "busy" -> SyncMessage.Res(R.string.sync_error_busy)
     "signIn" -> SyncMessage.Res(R.string.sync_error_sign_in)
     "duplicate" -> SyncMessage.Res(R.string.sync_error_duplicate, detail)

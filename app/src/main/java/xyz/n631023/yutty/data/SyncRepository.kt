@@ -272,8 +272,13 @@ class SyncRepository(
             failure = "network" to msg
             throw FfiException.Sync("network", msg)
         } catch (e: NotConverged) {
-            failure = "busy" to "another device kept writing"
-            throw FfiException.Sync("busy", "another device kept writing")
+            val (reason, detail) = when (e.status) {
+                423 -> "locked" to "the WebDAV server reported the file is locked (HTTP 423)"
+                412 -> "precondition" to "the WebDAV server kept rejecting conditional writes (HTTP 412)"
+                else -> "busy" to "another device kept writing"
+            }
+            failure = reason to detail
+            throw FfiException.Sync(reason, detail)
         } catch (e: DriveAuth.NeedsUser) {
             failure = "signIn" to "Google needs you to sign in again"
             throw FfiException.Sync("signIn", "Google needs you to sign in again")
@@ -296,7 +301,11 @@ class SyncRepository(
                 forceFirst,
                 download = { force -> sendDav(v, v.webdavDownloadRequest(force)) },
                 step = { r -> v.webdavSyncStep(r.status.toUShort(), r.body, r.etag, deviceName, appVersion, allowedDeletions) },
-                upload = { req, body, _ -> v.webdavUploadResult(sendDav(v, req, body).status.toUShort()) },
+                upload = { req, body, _ ->
+                    val resp = sendDav(v, req, body)
+                    v.webdavUploadResult(resp.status.toUShort())
+                    resp.status
+                },
             )
             else -> httpCycle(
                 forceFirst,
@@ -305,6 +314,7 @@ class SyncRepository(
                 upload = { req, body, conditional ->
                     val r = send(req, body)
                     v.s3UploadResult(r.status.toUShort(), r.body, conditional)
+                    r.status
                 },
             )
         }
@@ -314,11 +324,12 @@ class SyncRepository(
         forceFirst: Boolean,
         download: (force: Boolean) -> HttpResponse,
         step: (HttpResponse) -> SyncStep,
-        /** Sends the upload and hands the response to Rust; either way the next round reads the file again. */
-        upload: (HttpRequest, ByteArray, conditional: Boolean) -> Unit,
+        /** Sends the upload and hands the response to Rust; returns its HTTP status. */
+        upload: (HttpRequest, ByteArray, conditional: Boolean) -> Int,
     ): SyncOutcome {
         var force = forceFirst
         var uploads = 0
+        var lastUploadStatus: Int? = null
         repeat(MAX_ROUNDS) {
             val read = download(force)
             // Key derivation is CPU-bound.
@@ -333,14 +344,14 @@ class SyncRepository(
                     keepBackup(read.body)
                     if (uploads > 0) delay(jitter(uploads))
                     uploads++
-                    upload(next.request, next.body, next.conditional)
+                    lastUploadStatus = upload(next.request, next.body, next.conditional)
                     // Stored: read it back to verify. Retry: read what won.
                     force = true
                 }
                 is SyncStep.Put -> error("a Drive step in an HTTP cycle")
             }
         }
-        throw NotConverged()
+        throw NotConverged(lastUploadStatus)
     }
 
     /**
@@ -512,7 +523,7 @@ class SyncRepository(
         }
     }
 
-    private class NotConverged : Exception()
+    private class NotConverged(val status: Int? = null) : Exception()
 
     private companion object {
         const val TAG = "YuttySync"

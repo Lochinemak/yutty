@@ -192,6 +192,20 @@ class FileSession(
     @Volatile private var closeWhenIdle = false
 
     val viaTerminal: Boolean get() = terminal != null
+    val terminalId: String? get() = terminal?.id
+    val canSendToTerminal: Boolean get() = terminal?.state?.value is SessionState.Connected
+
+    fun insertPathInTerminal(path: RemotePath): Boolean {
+        val t = terminal?.takeIf { it.state.value is SessionState.Connected } ?: return false
+        t.sendText("${shellQuote(path.display)} ")
+        return true
+    }
+
+    fun cdInTerminal(dir: RemotePath): Boolean {
+        val t = terminal?.takeIf { it.state.value is SessionState.Connected } ?: return false
+        t.sendText("cd ${shellQuote(dir.display)}\r")
+        return true
+    }
 
     val busy: Boolean get() = _transfers.value.any { it.active }
 
@@ -505,4 +519,13 @@ fun FfiException.toFileError(): FileError = when (this) {
     is FfiException.Network, is FfiException.Timeout -> FileError.Network
     is FfiException.Remote -> FileError.Other(detail)
     else -> FileError.Other(detailText())
+}
+
+/** POSIX-shell-safe single-argument quoting (leaves simple paths unquoted). */
+fun shellQuote(arg: String): String {
+    if (arg.isEmpty()) return "''"
+    if (arg.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it in "_./:@%+=,-" }) {
+        return arg
+    }
+    return "'" + arg.replace("'", "'\\''") + "'"
 }

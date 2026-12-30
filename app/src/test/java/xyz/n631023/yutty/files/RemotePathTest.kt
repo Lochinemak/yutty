@@ -6,6 +6,7 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 import xyz.n631023.yutty.session.RemotePath
+import xyz.n631023.yutty.session.shellQuote
 import xyz.n631023.yutty.ui.files.modeString
 
 class RemotePathTest {
@@ -54,5 +55,14 @@ class RemotePathTest {
         assertEquals("rwsr-xr-x", modeString(0x89ED)) // 04755
         assertEquals("rwxrwxrwt", modeString(0x43FF)) // 041777
         assertEquals("rw-r-S---", modeString(0x05A0)) // 02640
+    }
+
+    @Test
+    fun shellQuotingHandlesSafeAndSpecialPaths() {
+        assertEquals("''", shellQuote(""))
+        assertEquals("/var/log/nginx/error.log", shellQuote("/var/log/nginx/error.log"))
+        assertEquals("'/srv/my folder/a.txt'", shellQuote("/srv/my folder/a.txt"))
+        assertEquals("'/srv/it'\\''s/file\$1'", shellQuote("/srv/it's/file\$1"))
+        assertEquals("'/srv/中文/文档.md'", shellQuote("/srv/中文/文档.md"))
     }
 }

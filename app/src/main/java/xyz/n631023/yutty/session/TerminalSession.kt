@@ -39,7 +39,9 @@ import xyz.n631023.yutty.core.SnippetRecord
 import xyz.n631023.yutty.core.snippetLineDelayMs
 import xyz.n631023.yutty.core.snippetWrites
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import xyz.n631023.yutty.core.SshSession
 import xyz.n631023.yutty.core.Vault
 import xyz.n631023.yutty.data.HostSummary
@@ -52,6 +54,8 @@ sealed interface SessionState {
     /** [hop] is set on a route with jump hosts. */
     data class Connecting(val stage: ConnectStage, val hop: Hop? = null) : SessionState
     data object Connected : SessionState
+    /** Waiting to reconnect after an unexpected drop. */
+    data class Reconnecting(val attempt: Int, val of: Int, val secondsLeft: Int) : SessionState
     data class Ended(val reason: EndReason, val detail: String? = null) : SessionState
 }
 
@@ -104,6 +108,8 @@ class TerminalSession(
     val prompt: StateFlow<PendingPrompt?> = prompts.prompt
 
     @Volatile private var ssh: SshSession? = null
+    @Volatile private var manualDisconnect = false
+    @Volatile private var wakeReconnect: CompletableDeferred<Unit>? = null
     private val size = MutableStateFlow<Pair<Int, Int>?>(null)
 
     @Volatile private var codec = TerminalCodec(initialEncoding)
@@ -152,6 +158,14 @@ class TerminalSession(
         }
     }
 
+    /** Types [text] directly into the shell (e.g. a path or `cd` command from SFTP). */
+    fun sendText(text: String) {
+        if (text.isEmpty()) return
+        scope.launch {
+            snippetLock.withLock { ssh?.write(codec.encodeText(text)) }
+        }
+    }
+
     @OptIn(FlowPreview::class)
     fun start() {
         // The IME slides in over ~250 ms and the view re-measures every
@@ -164,67 +178,123 @@ class TerminalSession(
         scope.launch { run() }
     }
 
+    /** Skips the remaining auto-reconnect countdown and dials right away. */
+    fun reconnectNow() {
+        wakeReconnect?.complete(Unit)
+    }
+
     private suspend fun run() {
-        val (cols, rows) = size.value ?: (80 to 24)
-        // Address and saved secrets are resolved from the vault inside Rust.
-        val options = SessionOptions(
-            term = prefs.term,
-            cols = cols.toUInt(),
-            rows = rows.toUInt(),
-            keepaliveSecs = prefs.keepaliveSecs.toUInt(),
-            keepaliveMax = prefs.keepaliveMax.toUInt(),
-            // A GB18030 host keeps its own locale: asking for UTF-8 would
-            // make programs print what the terminal then misreads.
-            env = if (codec.encoding == TerminalCodec.UTF8) listOf(EnvVar("LANG", "en_US.UTF-8")) else emptyList(),
-        )
         val quick = QuickTarget.fromId(host.id)
-        val session = try {
-            when {
-                host.protocol == LocalTerminal.PROTOCOL -> core.await().openLocalShell(localHome, options)
-                // Typed in by hand: no saved secrets, so passwords are asked for.
-                quick != null -> core.await().connect(
-                    ConnectRequest(
-                        host = quick.hostname,
-                        port = quick.port.toUShort(),
-                        username = quick.username,
-                        method = AuthMethod.AUTO,
-                        term = options.term,
-                        cols = options.cols,
-                        rows = options.rows,
-                        keepaliveSecs = options.keepaliveSecs,
-                        keepaliveMax = options.keepaliveMax,
-                        env = options.env,
-                    ),
-                    prompts,
-                )
-                else -> core.await().connectHost(vault.await(), host.id, options, prompts)
+        val isLocal = host.protocol == LocalTerminal.PROTOCOL
+        var attempt = 0
+        while (scope.isActive && !manualDisconnect) {
+            _state.value = SessionState.Connecting(ConnectStage.CONNECTING)
+            val (cols, rows) = size.value ?: (80 to 24)
+            // Address and saved secrets are resolved from the vault inside Rust.
+            val options = SessionOptions(
+                term = prefs.term,
+                cols = cols.toUInt(),
+                rows = rows.toUInt(),
+                keepaliveSecs = prefs.keepaliveSecs.toUInt(),
+                keepaliveMax = prefs.keepaliveMax.toUInt(),
+                // A GB18030 host keeps its own locale: asking for UTF-8 would
+                // make programs print what the terminal then misreads.
+                env = if (codec.encoding == TerminalCodec.UTF8) listOf(EnvVar("LANG", "en_US.UTF-8")) else emptyList(),
+            )
+            val session = try {
+                when {
+                    isLocal -> core.await().openLocalShell(localHome, options)
+                    // Typed in by hand: no saved secrets, so passwords are asked for.
+                    quick != null -> core.await().connect(
+                        ConnectRequest(
+                            host = quick.hostname,
+                            port = quick.port.toUShort(),
+                            username = quick.username,
+                            method = AuthMethod.AUTO,
+                            term = options.term,
+                            cols = options.cols,
+                            rows = options.rows,
+                            keepaliveSecs = options.keepaliveSecs,
+                            keepaliveMax = options.keepaliveMax,
+                            env = options.env,
+                        ),
+                        prompts,
+                    )
+                    else -> core.await().connectHost(vault.await(), host.id, options, prompts)
+                }
+            } catch (e: FfiException) {
+                val reason = endReason(e)
+                if (!isLocal && attempt > 0 && canAutoReconnect(reason) && attempt < MAX_RECONNECT_ATTEMPTS && prefs.reconnectSecs > 0 && !manualDisconnect) {
+                    attempt++
+                    waitForReconnect(attempt)
+                    continue
+                }
+                end(reason, e.detailText())
+                return
             }
-        } catch (e: FfiException) {
-            end(endReason(e), e.detailText())
+            ssh = session
+            attempt = 0
+            size.value?.let { (c, r) -> session.resize(c.toUInt(), r.toUInt()) }
+            _state.value = SessionState.Connected
+            // As the desktop does after each login: learn the host's OS for its
+            // icon. Best effort; a failure leaves the stored value alone.
+            if (host.supported && quick == null) scope.launch {
+                val os = runCatching { session.detectOs(host.icon.skipProbe) }.getOrNull() ?: return@launch
+                runCatching { onOsDetected(host.id, os) }.onFailure { Log.w(TAG, "could not store detected OS") }
+            }
+
+            val firstOutput = CompletableDeferred<Unit>()
+            val startup = (if (isLocal) prefs.localStartupCommand else session.startupCommand().orEmpty()).trim()
+            if (startup.isNotEmpty()) {
+                scope.launch {
+                    withTimeoutOrNull(300) { firstOutput.await() }
+                    if (ssh === session && !manualDisconnect) {
+                        sendText("${startup.trimEnd('\r', '\n')}\r")
+                    }
+                }
+            }
+
+            var exit: UInt? = null
+            while (true) {
+                when (val ev = session.read()) {
+                    is SessionEvent.Data -> {
+                        firstOutput.complete(Unit)
+                        paste.feed(ev.bytes)
+                        emulator.writeInput(codec.decodeOutput(ev.bytes))
+                    }
+                    is SessionEvent.Exit -> exit = ev.code
+                    SessionEvent.Closed -> break
+                }
+            }
+            ssh = null
+            session.destroy()
+            val reason = if (exit != null) EndReason.Exited else EndReason.Disconnected
+            if (!isLocal && canAutoReconnect(reason) && prefs.reconnectSecs > 0 && !manualDisconnect && scope.isActive) {
+                attempt = 1
+                waitForReconnect(attempt)
+                continue
+            }
+            end(reason, exit?.toString())
             return
         }
-        ssh = session
-        size.value?.let { (c, r) -> session.resize(c.toUInt(), r.toUInt()) }
-        _state.value = SessionState.Connected
-        // As the desktop does after each login: learn the host's OS for its
-        // icon. Best effort; a failure leaves the stored value alone.
-        if (host.supported && quick == null) scope.launch {
-            val os = runCatching { session.detectOs(host.icon.skipProbe) }.getOrNull() ?: return@launch
-            runCatching { onOsDetected(host.id, os) }.onFailure { Log.w(TAG, "could not store detected OS") }
+        if (manualDisconnect && _state.value !is SessionState.Ended) {
+            end(EndReason.Cancelled, null)
         }
+    }
 
-        var exit: UInt? = null
-        while (true) {
-            when (val ev = session.read()) {
-                is SessionEvent.Data -> {
-                    paste.feed(ev.bytes)
-                    emulator.writeInput(codec.decodeOutput(ev.bytes))
-                }
-                is SessionEvent.Exit -> exit = ev.code
-                SessionEvent.Closed -> break
+    private suspend fun waitForReconnect(attempt: Int) {
+        val wake = CompletableDeferred<Unit>()
+        wakeReconnect = wake
+        try {
+            var remaining = prefs.reconnectSecs.coerceAtLeast(1)
+            while (remaining > 0 && !wake.isCompleted && !manualDisconnect && scope.isActive) {
+                _state.value = SessionState.Reconnecting(attempt, MAX_RECONNECT_ATTEMPTS, remaining)
+                withTimeoutOrNull(1_000L) { wake.await() }
+                remaining--
             }
+        } finally {
+            wakeReconnect = null
         }
-        end(if (exit != null) EndReason.Exited else EndReason.Disconnected, exit?.toString())
     }
 
     private fun end(reason: EndReason, detail: String?) {
@@ -261,6 +331,8 @@ class TerminalSession(
 
     /** Asks the server to close; the reader loop then ends the session. */
     fun disconnect() {
+        manualDisconnect = true
+        wakeReconnect?.cancel()
         val s = ssh
         if (s == null) {
             scope.cancel()
@@ -289,6 +361,14 @@ class TerminalSession(
 
     internal companion object {
         const val TAG = "YuttySession"
+        const val MAX_RECONNECT_ATTEMPTS = 5
+
+        internal fun canAutoReconnect(reason: EndReason): Boolean =
+            reason == EndReason.Disconnected ||
+                reason == EndReason.Network ||
+                reason == EndReason.Timeout ||
+                reason == EndReason.Proxy ||
+                reason == EndReason.JumpHost
 
         internal fun endReason(e: FfiException): EndReason = when (e) {
             is FfiException.Cancelled -> EndReason.Cancelled

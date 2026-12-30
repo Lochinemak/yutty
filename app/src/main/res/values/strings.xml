@@ -126,6 +126,10 @@
     <string name="settings_font">Terminal font size</string>
     <string name="settings_keepalive">Keepalive interval</string>
     <string name="settings_keepalive_off">Off</string>
+    <string name="settings_reconnect">Auto-reconnect</string>
+    <string name="settings_local_startup">Local terminal startup command</string>
+    <string name="settings_local_startup_hint">Optional command run on open</string>
+    <string name="terminal_reconnecting">Reconnecting in %1$ds (%2$d/%3$d)…</string>
     <string name="settings_known_hosts">Trusted servers</string>
     <string name="settings_known_hosts_empty">No trusted servers yet</string>
     <string name="settings_forget">Forget</string>
@@ -195,6 +199,8 @@
     <string name="sync_error_selfcheck">Yutty stopped before uploading because its own check failed. Nothing was written. (%1$s)</string>
     <string name="sync_error_gone">The vault file disappeared from the store during the upload. Nothing was created.</string>
     <string name="sync_error_busy">Another device kept changing the vault. Yutty will try again later.</string>
+    <string name="sync_error_locked">The WebDAV server reported the sync file is locked (HTTP 423). Try again later.</string>
+    <string name="sync_error_precondition">The WebDAV server kept rejecting conditional writes (HTTP 412).</string>
     <string name="sync_adopt">Use the copy in the store</string>
     <string name="sync_adopt_confirm">Replace this device\'s vault with the copy in the store? Changes made here that are not in the store are lost.</string>
     <string name="sync_adopt_action">Replace</string>
@@ -215,6 +221,10 @@
     <string name="files_stage_opening">Opening SFTP…</string>
     <string name="files_upload">Upload</string>
     <string name="files_download">Download</string>
+    <string name="files_copy_path">Copy path</string>
+    <string name="files_path_copied">Path copied</string>
+    <string name="files_insert_in_terminal">Insert path in terminal</string>
+    <string name="files_open_in_terminal">Open in terminal (cd)</string>
     <string name="files_new_folder">New folder</string>
     <string name="files_rename">Rename</string>
     <string name="files_delete">Delete</string>
@@ -352,11 +362,26 @@
     <string name="paste">Paste</string>
     <string name="terminal_theme">Terminal theme</string>
     <string name="hosts_search_clear">Clear search</string>
+    <string name="hosts_export_openssh">Export OpenSSH config</string>
+    <string name="hosts_export_openssh_done">OpenSSH config exported</string>
+    <string name="hosts_export_openssh_failed">Could not export OpenSSH config</string>
     <plurals name="hosts_group_count">
         <item quantity="one">%d host</item>
         <item quantity="other">%d hosts</item>
     </plurals>
     <string name="group_edit_title">Edit group</string>
+    <string name="group_defaults_title">Group defaults</string>
+    <string name="group_defaults_identity">Default identity</string>
+    <string name="group_defaults_identity_none">None (inherit)</string>
+    <string name="group_defaults_username">Default username</string>
+    <string name="group_defaults_port">Default port</string>
+    <string name="group_defaults_port_invalid">Port must be 1–65535</string>
+    <string name="group_defaults_direct_proxy">Direct (no proxy)</string>
+    <string name="group_defaults_direct_proxy_hint">Bypass parent group and global default proxy</string>
+    <string name="edit_direct_proxy_hint">Bypass group and global default proxy</string>
+    <string name="group_defaults_proxy_note">Current group proxy: %1$s</string>
+    <string name="group_defaults_startup">Startup command</string>
+    <string name="group_defaults_startup_hint">Optional command run after login</string>
     <string name="group_name">Name</string>
     <string name="group_parent">Parent group</string>
     <string name="group_parent_none">None (top level)</string>

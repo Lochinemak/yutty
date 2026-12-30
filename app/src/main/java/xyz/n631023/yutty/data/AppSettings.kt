@@ -20,6 +20,10 @@ data class TerminalPrefs(
     val themeId: String = "yutty-night",
     val keepaliveSecs: Int = 30,
     val keepaliveMax: Int = 10,
+    /** Seconds to wait before auto-reconnecting a dropped SSH terminal; 0 disables. */
+    val reconnectSecs: Int = 0,
+    /** Optional command sent automatically when opening the local terminal. */
+    val localStartupCommand: String = "",
     val term: String = "xterm-256color",
 )
 
@@ -38,6 +42,8 @@ class AppSettings(context: Context, scope: CoroutineScope) {
                 themeId = prefs.getString("terminalTheme", null) ?: "yutty-night",
                 keepaliveSecs = prefs.getInt("keepaliveSecs", 30),
                 keepaliveMax = prefs.getInt("keepaliveMax", 10),
+                reconnectSecs = prefs.getInt("reconnectSecs", 0),
+                localStartupCommand = prefs.getString("localStartupCommand", null).orEmpty(),
             )
         }
     }
@@ -59,6 +65,8 @@ class AppSettings(context: Context, scope: CoroutineScope) {
                 putString("terminalTheme", next.themeId)
                 putInt("keepaliveSecs", next.keepaliveSecs)
                 putInt("keepaliveMax", next.keepaliveMax)
+                putInt("reconnectSecs", next.reconnectSecs)
+                putString("localStartupCommand", next.localStartupCommand)
             }
         }
     }

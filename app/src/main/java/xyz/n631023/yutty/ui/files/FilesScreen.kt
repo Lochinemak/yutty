@@ -1,6 +1,8 @@
 package xyz.n631023.yutty.ui.files
 
 import xyz.n631023.yutty.ui.theme.MonoFamily
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -152,7 +154,13 @@ private sealed interface Dialog {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun FilesScreen(graph: AppGraph, sessionId: String, onExit: () -> Unit, onReopen: (String) -> Unit) {
+fun FilesScreen(
+    graph: AppGraph,
+    sessionId: String,
+    onExit: () -> Unit,
+    onReopen: (String) -> Unit,
+    onOpenTerminal: (String) -> Unit = {},
+) {
     val session = remember(sessionId) { graph.sessions.findFiles(sessionId) }
     if (session == null) {
         LaunchedEffect(Unit) { onExit() }
@@ -245,6 +253,17 @@ fun FilesScreen(graph: AppGraph, sessionId: String, onExit: () -> Unit, onReopen
                                         menu = false
                                     },
                                 )
+                                val currentDir = listing.dir
+                                val pairedTermId = session.terminalId
+                                if (currentDir != null && pairedTermId != null && session.canSendToTerminal) {
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.files_open_in_terminal)) },
+                                        onClick = {
+                                            menu = false
+                                            if (session.cdInTerminal(currentDir)) onOpenTerminal(pairedTermId)
+                                        },
+                                    )
+                                }
                             }
                         }
                     }
@@ -299,6 +318,25 @@ fun FilesScreen(graph: AppGraph, sessionId: String, onExit: () -> Unit, onReopen
                     actionsFor = null
                     pendingDownload = item
                     createDocument.launch(item.name)
+                }
+            }
+            SheetAction(FileIcons.Copy, stringResource(R.string.files_copy_path)) {
+                actionsFor = null
+                context.getSystemService(ClipboardManager::class.java)
+                    ?.setPrimaryClip(ClipData.newPlainText("path", item.path.display))
+                scope.launch { snackbar.showSnackbar(resources.getString(R.string.files_path_copied)) }
+            }
+            val pairedTermId = session.terminalId
+            if (pairedTermId != null && session.canSendToTerminal) {
+                if (item.isDir) {
+                    SheetAction(FileIcons.Terminal, stringResource(R.string.files_open_in_terminal)) {
+                        actionsFor = null
+                        if (session.cdInTerminal(item.path)) onOpenTerminal(pairedTermId)
+                    }
+                }
+                SheetAction(FileIcons.Paste, stringResource(R.string.files_insert_in_terminal)) {
+                    actionsFor = null
+                    if (session.insertPathInTerminal(item.path)) onOpenTerminal(pairedTermId)
                 }
             }
             SheetAction(Icons.Filled.Edit, stringResource(R.string.files_rename)) {
@@ -609,7 +647,7 @@ private fun StatusPane(state: SessionState, host: HostSummary, onReconnect: () -
                         Button(onClick = onReconnect) { Text(stringResource(R.string.reconnect)) }
                     }
                 }
-                SessionState.Connected -> {}
+                is SessionState.Reconnecting, SessionState.Connected -> {}
             }
         }
     }

@@ -164,8 +164,12 @@ fun TerminalScreen(graph: AppGraph, initialSessionId: String, onExit: () -> Unit
                 modifiers = modifiers,
                 active = page == pager.currentPage,
                 onReconnect = {
-                    graph.sessions.close(session.id)
-                    graph.sessions.open(session.host)
+                    if (session.state.value is SessionState.Reconnecting) {
+                        session.reconnectNow()
+                    } else {
+                        graph.sessions.close(session.id)
+                        graph.sessions.open(session.host)
+                    }
                 },
                 onClose = { graph.sessions.close(session.id) },
             )
@@ -301,7 +305,7 @@ private fun SessionChip(
     val bg by animateColorAsState(if (selected) theme.accent.copy(alpha = 0.22f) else theme.cap, label = "chip")
     val dot = when (state) {
         SessionState.Connected -> theme.ansi[2]
-        is SessionState.Connecting -> theme.ansi[3]
+        is SessionState.Connecting, is SessionState.Reconnecting -> theme.ansi[3]
         is SessionState.Ended -> theme.ansi[1]
     }
     Row(
@@ -401,6 +405,17 @@ private fun StatusCard(state: SessionState, host: HostSummary, onReconnect: () -
                         Text(it, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                     }
                     Text(stageText(state.stage))
+                }
+                is SessionState.Reconnecting -> {
+                    CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 3.dp)
+                    Text(
+                        stringResource(R.string.terminal_reconnecting, state.secondsLeft, state.attempt, state.of),
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        OutlinedButton(onClick = onClose) { Text(stringResource(R.string.close)) }
+                        Button(onClick = onReconnect) { Text(stringResource(R.string.reconnect)) }
+                    }
                 }
                 is SessionState.Ended -> {
                     Text(endText(state), style = MaterialTheme.typography.titleMedium)

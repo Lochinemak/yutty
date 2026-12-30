@@ -1,5 +1,7 @@
 package xyz.n631023.yutty.data
 
+import xyz.n631023.yutty.core.GroupDefaultsInput
+import xyz.n631023.yutty.core.GroupDefaultsRecord
 import xyz.n631023.yutty.core.GroupEditProblem
 import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
@@ -127,6 +129,16 @@ class VaultRepository(private val vault: CompletableDeferred<Vault>, scope: Coro
      */
     suspend fun editGroup(path: String, name: String, parent: String?): String = write { it.editGroup(path, name, parent) }
 
+    /** SSH defaults configured directly on group [path]. */
+    suspend fun groupDefaults(path: String): GroupDefaultsRecord = withContext(Dispatchers.IO) {
+        vault.await().groupDefaults(path)
+    }
+
+    /** Saves SSH defaults on group [path], keeping desktop-only fields intact. */
+    suspend fun saveGroupDefaults(path: String, input: GroupDefaultsInput) = write {
+        it.saveGroupDefaults(path, input)
+    }
+
     /** Keeps one value of a conflict on every device (once uploaded). */
     suspend fun resolveConflict(key: String, dot: String) = write { it.resolveConflict(key, dot) }
 
@@ -159,6 +171,8 @@ class VaultRepository(private val vault: CompletableDeferred<Vault>, scope: Coro
                 iconColor = it.icon.color,
                 detectedOs = it.icon.detectedOs,
                 manualOs = it.icon.manualOs,
+                directProxy = it.directProxy,
+                startupCommand = it.startupCommand.orEmpty(),
             )
         }
     }
@@ -191,11 +205,18 @@ class VaultRepository(private val vault: CompletableDeferred<Vault>, scope: Coro
                 } else {
                     null
                 },
+                directProxy = edited.directProxy,
+                startupCommand = edited.startupCommand.trim().ifEmpty { null },
             ),
         )
     }
 
     override suspend fun delete(id: String) = write { it.deleteHost(id) }
+
+    /** Exports every SSH host in the vault as an OpenSSH client config file. */
+    suspend fun exportOpenSshConfig(): String = withContext(Dispatchers.IO) {
+        vault.await().exportOpensshConfig()
+    }
 
     override suspend fun recordDetectedOs(id: String, os: String) = withContext(Dispatchers.IO) {
         val v = vault.await()

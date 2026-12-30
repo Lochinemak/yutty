@@ -2,6 +2,7 @@ package xyz.n631023.yutty.session
 
 import android.util.Log
 import androidx.compose.runtime.Immutable
+import kotlin.random.Random
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -83,7 +84,7 @@ class ForwardSession(
                 if (attempt > 0 && retryable(reason) && attempt < MAX_ATTEMPTS) {
                     attempt++
                     set(ForwardState.Retrying(attempt, MAX_ATTEMPTS))
-                    delay(RETRY_DELAY_MS)
+                    delay(retryDelayMs(attempt))
                     continue
                 }
                 stopped(reason, e.detailText())
@@ -110,7 +111,7 @@ class ForwardSession(
                     if (rule.autoReconnect && scope.isActive) {
                         attempt = 1
                         set(ForwardState.Retrying(attempt, MAX_ATTEMPTS))
-                        delay(RETRY_DELAY_MS)
+                        delay(retryDelayMs(attempt))
                         continue
                     }
                     stopped(EndReason.Disconnected, null)
@@ -155,11 +156,21 @@ class ForwardSession(
         forward?.stop()
     }
 
-    private companion object {
+    internal companion object {
         const val TAG = "YuttyForward"
-        // The desktop's policy: five tries, three seconds apart.
-        const val MAX_ATTEMPTS = 5
-        const val RETRY_DELAY_MS = 3000L
+        // Capped exponential backoff (2s -> 4s -> 8s -> 16s -> 30s...) with
+        // jitter so mobile network handoffs have time to recover without
+        // hammering the server.
+        const val MAX_ATTEMPTS = 8
+        const val INITIAL_RETRY_DELAY_MS = 2_000L
+        const val MAX_RETRY_DELAY_MS = 30_000L
+
+        internal fun retryDelayMs(attempt: Int, jitter: Double = Random.nextDouble()): Long {
+            val shift = (attempt - 1).coerceIn(0, 10)
+            val base = (INITIAL_RETRY_DELAY_MS shl shift).coerceAtMost(MAX_RETRY_DELAY_MS)
+            val factor = 0.8 + 0.4 * jitter.coerceIn(0.0, 1.0)
+            return (base * factor).toLong().coerceIn(INITIAL_RETRY_DELAY_MS / 2, MAX_RETRY_DELAY_MS)
+        }
 
         fun retryable(r: EndReason) =
             r == EndReason.Network || r == EndReason.Timeout || r == EndReason.Proxy || r == EndReason.JumpHost

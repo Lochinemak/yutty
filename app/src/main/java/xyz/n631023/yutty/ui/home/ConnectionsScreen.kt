@@ -370,7 +370,7 @@ private fun OpenCard(
     val dot by animateColorAsState(
         when (s) {
             is SessionState.Connected -> Color(0xFF2EB67D)
-            is SessionState.Connecting -> Color(0xFFE0A100)
+            is SessionState.Connecting, is SessionState.Reconnecting -> Color(0xFFE0A100)
             is SessionState.Ended -> Color(0xFF8A8F98)
         },
         label = "connection-dot",
@@ -401,6 +401,7 @@ private fun OpenCard(
                 when (val st = s) {
                     is SessionState.Connected -> stringResource(R.string.connections_connected)
                     is SessionState.Connecting -> stageText(st.stage)
+                    is SessionState.Reconnecting -> stringResource(R.string.terminal_reconnecting, st.secondsLeft, st.attempt, st.of)
                     is SessionState.Ended -> endText(st)
                 },
                 style = MaterialTheme.typography.bodyMedium,

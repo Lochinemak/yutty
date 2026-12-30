@@ -68,6 +68,10 @@ data class HostDraft(
     val detectedOs: String = "",
     /** The OS last picked by hand, offered first when switching to manual. */
     val manualOs: String = "",
+    /** Host-level `Direct (no proxy)` override. */
+    val directProxy: Boolean = false,
+    /** Host-level command run automatically after login. */
+    val startupCommand: String = "",
 ) {
     /** The sign-in choice, compared with the original to tell "unchanged". */
     val credential: Triple<AuthMode, String?, String?>

@@ -22,6 +22,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -29,10 +30,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import xyz.n631023.yutty.ui.theme.MonoFamily
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
@@ -288,21 +291,46 @@ fun HostEditScreen(
                 }
             }
             HostIconEditor(d) { f -> vm.edit(f) }
-            saved?.takeIf { it.jumpHosts.isNotEmpty() || it.proxy != null }?.let { RouteInfo(it) }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+            ) {
+                Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                    Text(stringResource(R.string.group_defaults_direct_proxy), style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        stringResource(R.string.edit_direct_proxy_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(checked = d.directProxy, onCheckedChange = { on -> vm.edit { it.copy(directProxy = on) } })
+            }
+            OutlinedTextField(
+                value = d.startupCommand,
+                onValueChange = { v -> vm.edit { it.copy(startupCommand = v) } },
+                label = { Text(stringResource(R.string.group_defaults_startup)) },
+                placeholder = { Text(stringResource(R.string.group_defaults_startup_hint)) },
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = MonoFamily),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            saved?.takeIf { it.jumpHosts.isNotEmpty() || (!d.directProxy && it.proxy != null) }?.let { RouteInfo(it, showProxy = !d.directProxy) }
         }
     }
 }
 
 /** Jump hosts and proxy, set on the desktop and shown read-only here. */
 @Composable
-private fun RouteInfo(host: HostSummary) {
+private fun RouteInfo(host: HostSummary, showProxy: Boolean) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(top = 8.dp)) {
         Text(stringResource(R.string.edit_route), style = MaterialTheme.typography.labelLarge)
         if (host.jumpHosts.isNotEmpty()) {
             Text(stringResource(R.string.edit_route_jump_hosts, host.jumpHosts.joinToString(" → ")), style = MaterialTheme.typography.bodyMedium)
         }
-        host.proxy?.let {
-            Text(stringResource(R.string.edit_route_proxy, proxyText(it)), style = MaterialTheme.typography.bodyMedium)
+        if (showProxy) {
+            host.proxy?.let {
+                Text(stringResource(R.string.edit_route_proxy, proxyText(it)), style = MaterialTheme.typography.bodyMedium)
+            }
         }
         Text(
             stringResource(R.string.edit_route_read_only),

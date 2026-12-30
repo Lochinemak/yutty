@@ -256,6 +256,15 @@ fun YuttyNavHost(graph: AppGraph) {
                                     pop()
                                     backStack.add(FilesRoute(id))
                                 },
+                                onOpenTerminal = { termId ->
+                                    val idx = backStack.indexOfLast { it == TerminalRoute(termId) }
+                                    if (idx >= 0) {
+                                        while (backStack.lastIndex > idx) backStack.removeAt(backStack.lastIndex)
+                                    } else {
+                                        pop()
+                                        backStack.add(TerminalRoute(termId))
+                                    }
+                                },
                             )
                         }
                         entry<SettingsRoute> {

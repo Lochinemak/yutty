@@ -33,6 +33,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
@@ -62,6 +63,8 @@ class SettingsViewModel(private val graph: AppGraph) : ViewModel() {
     fun setFontSize(v: Float) = graph.settings.update { it.copy(fontSizeSp = v) }
     fun setTheme(id: String) = graph.settings.update { it.copy(themeId = id) }
     fun setKeepalive(secs: Int) = graph.settings.update { it.copy(keepaliveSecs = secs) }
+    fun setReconnect(secs: Int) = graph.settings.update { it.copy(reconnectSecs = secs) }
+    fun setLocalStartupCommand(cmd: String) = graph.settings.update { it.copy(localStartupCommand = cmd) }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -131,6 +134,34 @@ fun SettingsScreen(
                             )
                         }
                     }
+                }
+            }
+            item(key = "reconnect") {
+                Section(stringResource(R.string.settings_reconnect)) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    ) {
+                        listOf(0, 5, 15, 30, 60).forEach { secs ->
+                            FilterChip(
+                                selected = prefs.reconnectSecs == secs,
+                                onClick = { vm.setReconnect(secs) },
+                                label = { Text(if (secs == 0) stringResource(R.string.settings_keepalive_off) else "${secs}s") },
+                            )
+                        }
+                    }
+                }
+            }
+            item(key = "local_startup") {
+                Section(stringResource(R.string.settings_local_startup)) {
+                    OutlinedTextField(
+                        value = prefs.localStartupCommand,
+                        onValueChange = vm::setLocalStartupCommand,
+                        singleLine = true,
+                        placeholder = { Text(stringResource(R.string.settings_local_startup_hint)) },
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = MonoFamily),
+                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                    )
                 }
             }
             item(key = "divider") { HorizontalDivider(Modifier.padding(top = 16.dp)) }
