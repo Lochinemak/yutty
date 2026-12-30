@@ -158,29 +158,64 @@ pub struct Sftp {
 }
 
 impl Sftp {
+    fn ensure_alive(&self) -> Result<(), SftpError> {
+        if self.lease.connection().is_closed() {
+            return Err(SftpError::Connection("connection closed".into()));
+        }
+        Ok(())
+    }
+
+    fn map_err(&self, e: SftpError) -> SftpError {
+        if matches!(e, SftpError::Timeout) && self.lease.connection().is_closed() {
+            SftpError::Connection("connection closed".into())
+        } else {
+            e
+        }
+    }
+
     /// The directory the server starts in, normally the user's home.
     pub async fn home(&self) -> Result<Vec<u8>, SftpError> {
-        Ok(self.session.canonicalize(".").await?.into_bytes())
+        self.ensure_alive()?;
+        self.session
+            .canonicalize(".")
+            .await
+            .map(|p| p.into_bytes())
+            .map_err(|e| self.map_err(e.into()))
     }
 
     /// Resolves `..`, `.` and symlinks into an absolute path.
     pub async fn canonicalize(&self, path: &[u8]) -> Result<Vec<u8>, SftpError> {
-        Ok(self.session.canonicalize(path).await?.into_bytes())
+        self.ensure_alive()?;
+        self.session
+            .canonicalize(path)
+            .await
+            .map(|p| p.into_bytes())
+            .map_err(|e| self.map_err(e.into()))
     }
 
     /// Lists a directory, without `.` and `..`, in the server's order.
     pub async fn list(&self, dir: &[u8]) -> Result<Vec<Entry>, SftpError> {
+        self.ensure_alive()?;
         let mut entries = Vec::new();
         let mut links = JoinSet::new();
-        for e in self.session.read_dir(dir).await? {
+        let read = self
+            .session
+            .read_dir(dir)
+            .await
+            .map_err(|e| self.map_err(e.into()))?;
+        for e in read {
             let entry = entry(e.file_name().into_bytes(), &e.metadata());
-            if entry.kind == EntryKind::Symlink {
+            if entry.kind == EntryKind::Symlink && !self.lease.connection().is_closed() {
                 // Requests are pipelined on the channel, so resolving every
                 // link at once costs about one round trip.
                 let session = self.session.clone();
+                let conn = self.lease.connection().clone();
                 let index = entries.len();
                 let path = e.path();
                 links.spawn(async move {
+                    if conn.is_closed() {
+                        return (index, false);
+                    }
                     let to_dir = session
                         .metadata(path)
                         .await
@@ -200,9 +235,14 @@ impl Sftp {
 
     /// `lstat` of one path; symlinks are reported as such and resolved.
     pub async fn stat(&self, path: &[u8]) -> Result<Entry, SftpError> {
-        let meta = self.session.symlink_metadata(path).await?;
+        self.ensure_alive()?;
+        let meta = self
+            .session
+            .symlink_metadata(path)
+            .await
+            .map_err(|e| self.map_err(e.into()))?;
         let mut e = entry(base_name(path).to_vec(), &meta);
-        if e.kind == EntryKind::Symlink {
+        if e.kind == EntryKind::Symlink && !self.lease.connection().is_closed() {
             e.link_to_dir = self
                 .session
                 .metadata(path)
@@ -213,9 +253,10 @@ impl Sftp {
     }
 
     pub async fn exists(&self, path: &[u8]) -> Result<bool, SftpError> {
+        self.ensure_alive()?;
         match self.session.symlink_metadata(path).await {
             Ok(_) => Ok(true),
-            Err(e) => match SftpError::from(e) {
+            Err(e) => match self.map_err(SftpError::from(e)) {
                 SftpError::NotFound => Ok(false),
                 other => Err(other),
             },
@@ -226,7 +267,10 @@ impl Sftp {
         if self.exists(path).await? {
             return Err(SftpError::Exists);
         }
-        Ok(self.session.create_dir(path).await?)
+        self.session
+            .create_dir(path)
+            .await
+            .map_err(|e| self.map_err(e.into()))
     }
 
     /// Renames without replacing: fails with [`SftpError::Exists`] when
@@ -235,34 +279,62 @@ impl Sftp {
         if self.exists(to).await? {
             return Err(SftpError::Exists);
         }
-        Ok(self.session.rename(from, to).await?)
+        self.session
+            .rename(from, to)
+            .await
+            .map_err(|e| self.map_err(e.into()))
     }
 
     /// Removes a file, a symlink (never what it points at) or a directory.
     /// A non-empty directory needs `recursive`; its contents are removed
     /// depth-first without following symlinks.
     pub async fn remove(&self, path: &[u8], recursive: bool) -> Result<(), SftpError> {
-        let meta = self.session.symlink_metadata(path).await?;
+        self.ensure_alive()?;
+        let meta = self
+            .session
+            .symlink_metadata(path)
+            .await
+            .map_err(|e| self.map_err(e.into()))?;
         if !meta.file_type().is_dir() {
-            return Ok(self.session.remove_file(path).await?);
+            return self
+                .session
+                .remove_file(path)
+                .await
+                .map_err(|e| self.map_err(e.into()));
         }
         if !recursive {
-            return Ok(self.session.remove_dir(path).await?);
+            return self
+                .session
+                .remove_dir(path)
+                .await
+                .map_err(|e| self.map_err(e.into()));
         }
         // (path, children already queued)
         let mut stack = vec![(path.to_vec(), false)];
         while let Some((dir, expanded)) = stack.pop() {
+            self.ensure_alive()?;
             if expanded {
-                self.session.remove_dir(dir).await?;
+                self.session
+                    .remove_dir(dir)
+                    .await
+                    .map_err(|e| self.map_err(e.into()))?;
                 continue;
             }
             stack.push((dir.clone(), true));
-            for e in self.session.read_dir(dir.as_slice()).await? {
+            for e in self
+                .session
+                .read_dir(dir.as_slice())
+                .await
+                .map_err(|e| self.map_err(e.into()))?
+            {
                 let child = e.path().into_bytes();
                 if e.file_type().is_dir() {
                     stack.push((child, false));
                 } else {
-                    self.session.remove_file(child).await?;
+                    self.session
+                        .remove_file(child)
+                        .await
+                        .map_err(|e| self.map_err(e.into()))?;
                 }
             }
         }
@@ -282,8 +354,16 @@ impl Sftp {
         W: AsyncWrite + Unpin,
         P: FnMut(u64, Option<u64>) -> bool,
     {
-        let mut file = self.session.open(path).await?;
-        let meta = file.metadata().await?;
+        self.ensure_alive()?;
+        let mut file = self
+            .session
+            .open(path)
+            .await
+            .map_err(|e| self.map_err(e.into()))?;
+        let meta = file
+            .metadata()
+            .await
+            .map_err(|e| self.map_err(e.into()))?;
         if meta.file_type().is_dir() {
             return Err(SftpError::Failure("is a directory".into()));
         }
@@ -291,7 +371,10 @@ impl Sftp {
         let mut buf = vec![0u8; TRANSFER_CHUNK];
         let mut done = 0u64;
         loop {
-            let n = file.read(&mut buf).await.map_err(remote_io)?;
+            let n = file
+                .read(&mut buf)
+                .await
+                .map_err(|e| self.map_err(remote_io(e)))?;
             if n == 0 {
                 break;
             }
@@ -306,9 +389,9 @@ impl Sftp {
     }
 
     /// Streams `input` to `path`. An existing file is only replaced when
-    /// `replace` is set, keeps its permission bits, and stays untouched if
-    /// the upload fails or is cancelled. `progress(done)` is called after
-    /// every chunk; returning `false` cancels.
+    /// `replace` is set, keeps its permission bits (and best-effort owner/group),
+    /// and stays untouched if the upload fails or is cancelled. `progress(done)`
+    /// is called after every chunk; returning `false` cancels.
     pub async fn upload<R, P>(
         &self,
         path: &[u8],
@@ -320,9 +403,10 @@ impl Sftp {
         R: AsyncRead + Unpin,
         P: FnMut(u64) -> bool,
     {
+        self.ensure_alive()?;
         let existing = match self.session.metadata(path).await {
             Ok(m) => Some(m),
-            Err(e) => match SftpError::from(e) {
+            Err(e) => match self.map_err(SftpError::from(e)) {
                 SftpError::NotFound => None,
                 other => return Err(other),
             },
@@ -349,7 +433,8 @@ impl Sftp {
                     OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
                     attrs,
                 )
-                .await?;
+                .await
+                .map_err(|e| self.map_err(e.into()))?;
             let mut buf = vec![0u8; TRANSFER_CHUNK];
             let mut done = 0u64;
             loop {
@@ -357,19 +442,33 @@ impl Sftp {
                 if n == 0 {
                     break;
                 }
-                file.write_all(&buf[..n]).await.map_err(remote_io)?;
+                file.write_all(&buf[..n])
+                    .await
+                    .map_err(|e| self.map_err(remote_io(e)))?;
                 done += n as u64;
                 if !progress(done) {
                     return Err(SftpError::Cancelled);
                 }
             }
             // Waits for every write to be acknowledged, then closes.
-            file.shutdown().await.map_err(remote_io)?;
+            file.shutdown()
+                .await
+                .map_err(|e| self.map_err(remote_io(e)))?;
+            // Preserve owner/group when replacing an existing file (best-effort:
+            // non-root accounts cannot chown to another uid).
+            if let Some(m) = &existing
+                && (m.uid.is_some() || m.gid.is_some())
+            {
+                let mut owner = FileAttributes::empty();
+                owner.uid = m.uid;
+                owner.gid = m.gid;
+                let _ = self.session.set_metadata(tmp.as_slice(), owner).await;
+            }
             self.replace_with(&tmp, path, existing.is_some()).await?;
             Ok(done)
         }
         .await;
-        if result.is_err() {
+        if result.is_err() && !self.lease.connection().is_closed() {
             let _ = self.session.remove_file(tmp.as_slice()).await;
         }
         result

@@ -32,18 +32,78 @@ pub enum KeyInfoError {
     Invalid(String),
 }
 
+/// Normalizes pasted or synced private key text so CRLF / lone CR line
+/// endings and stray line-end spaces do not break header matching.
+pub(crate) fn normalize_pem(pem: &str) -> Zeroizing<String> {
+    let normalized = pem.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized.lines().map(str::trim_end).collect();
+    Zeroizing::new(lines.join("\n").trim().to_string())
+}
+
+/// Legacy PEM (`Proc-Type: 4,ENCRYPTED`) cipher name when it is one `russh`
+/// cannot decrypt (russh's PKCS#5 decoder handles `AES-128-CBC` only).
+pub(crate) fn unsupported_legacy_cipher(norm: &str) -> Option<String> {
+    for line in norm.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("DEK-Info:") {
+            let cipher = rest.trim().split(',').next().unwrap_or("").trim();
+            if !cipher.is_empty() && !cipher.eq_ignore_ascii_case("AES-128-CBC") {
+                return Some(cipher.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` when `norm` carries an encrypted private key header
+/// (PKCS#8, legacy PEM, or PuTTY PPK) or `err` indicates encryption.
+pub(crate) fn is_encrypted_key(norm: &str, err: &russh::keys::Error) -> bool {
+    if matches!(
+        err,
+        russh::keys::Error::KeyIsEncrypted | russh::keys::Error::SshKey(russh::keys::ssh_key::Error::Encrypted)
+    ) {
+        return true;
+    }
+    if norm.starts_with("PuTTY-User-Key-File-") {
+        return norm.lines().any(|l| {
+            l.trim()
+                .strip_prefix("Encryption:")
+                .is_some_and(|v| !v.trim().eq_ignore_ascii_case("none"))
+        });
+    }
+    norm.lines().any(|l| {
+        let t = l.trim();
+        t == "-----BEGIN ENCRYPTED PRIVATE KEY-----"
+            || (t.starts_with("Proc-Type:") && t.to_ascii_uppercase().contains("ENCRYPTED"))
+    })
+}
+
 /// Parses `pem` (OpenSSH, PKCS#1/#8, SEC1 or PuTTY), decrypting it with
 /// `passphrase` when it is protected.
 pub fn inspect_private_key(pem: &str, passphrase: Option<&str>) -> Result<KeyInfo, KeyInfoError> {
+    let norm = normalize_pem(pem);
     let passphrase = passphrase.filter(|p| !p.is_empty());
-    let plain = decode_secret_key(pem, None);
-    let encrypted = matches!(plain, Err(russh::keys::Error::KeyIsEncrypted));
+    let plain = decode_secret_key(&norm, None);
+    let encrypted = match &plain {
+        Ok(_) => false,
+        Err(e) => is_encrypted_key(&norm, e),
+    };
     let key = match (plain, passphrase) {
         (Ok(k), _) => k,
-        (Err(_), None) if encrypted => return Err(KeyInfoError::NeedsPassphrase),
+        (Err(_), None) if encrypted => {
+            if let Some(cipher) = unsupported_legacy_cipher(&norm) {
+                return Err(KeyInfoError::Unsupported(format!("encrypted PEM ({cipher})")));
+            }
+            return Err(KeyInfoError::NeedsPassphrase);
+        }
         (Err(e), None) => return Err(KeyInfoError::Invalid(e.to_string())),
         (Err(e), Some(_)) if !encrypted => return Err(KeyInfoError::Invalid(e.to_string())),
-        (Err(_), Some(p)) => decode_secret_key(pem, Some(p)).map_err(|_| KeyInfoError::WrongPassphrase)?,
+        (Err(_), Some(p)) => {
+            if let Some(cipher) = unsupported_legacy_cipher(&norm) {
+                return Err(KeyInfoError::Unsupported(format!("encrypted PEM ({cipher})")));
+            }
+            decode_secret_key(&norm, Some(p)).map_err(|_| KeyInfoError::WrongPassphrase)?
+        }
     };
     let public = key.public_key();
     let (key_type, key_size) = match public.algorithm() {
@@ -107,5 +167,30 @@ mod tests {
         assert!(ok.encrypted);
 
         assert!(matches!(inspect_private_key("hello", None), Err(KeyInfoError::Invalid(_))));
+    }
+
+    #[test]
+    fn encrypted_pkcs8_crlf_and_unsupported_legacy_pem() {
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let mut buf = Vec::new();
+        russh::keys::encode_pkcs8_pem_encrypted(&key, b"p@ss", 1000, &mut buf).unwrap();
+        let pkcs8 = String::from_utf8(buf).unwrap();
+
+        // Encrypted PKCS#8 must be recognized as needing a passphrase, not Invalid.
+        assert_eq!(inspect_private_key(&pkcs8, None), Err(KeyInfoError::NeedsPassphrase));
+        assert_eq!(inspect_private_key(&pkcs8, Some("wrong")), Err(KeyInfoError::WrongPassphrase));
+        let ok = inspect_private_key(&pkcs8, Some("p@ss")).unwrap();
+        assert!(ok.encrypted);
+        assert_eq!(ok.key_type, "ED25519");
+
+        // CRLF + trailing spaces on headers must still decode.
+        let crlf = pkcs8.replace('\n', " \r\n");
+        let ok_crlf = inspect_private_key(&crlf, Some("p@ss")).unwrap();
+        assert_eq!(ok_crlf.fingerprint, ok.fingerprint);
+
+        // Legacy PEM cipher that russh cannot decrypt reports Unsupported rather than WrongPassphrase.
+        let legacy = "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,00112233445566778899AABBCCDDEEFF\n\nAAAA\n-----END RSA PRIVATE KEY-----\n";
+        assert!(matches!(inspect_private_key(legacy, None), Err(KeyInfoError::Unsupported(_))));
+        assert!(matches!(inspect_private_key(legacy, Some("pw")), Err(KeyInfoError::Unsupported(_))));
     }
 }

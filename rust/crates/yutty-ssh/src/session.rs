@@ -7,12 +7,13 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use async_trait::async_trait;
-use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
+use russh::client::{self, AuthResult, DisconnectReason, KeyboardInteractiveAuthResponse};
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key};
 use russh::{ChannelMsg, MethodKind, Pty};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, watch};
 use zeroize::Zeroizing;
 
+use crate::keyinfo::{is_encrypted_key, normalize_pem, unsupported_legacy_cipher};
 use crate::known_hosts::{HostKeyStatus, KnownHosts, PresentedKey};
 use crate::forward::RemoteForwards;
 use crate::proxy::{self, DialError, ProxySpec};
@@ -287,8 +288,9 @@ pub struct Connection {
 struct ConnInner {
     handle: client::Handle<Client>,
     /// The jump hosts the target is reached through, closest first. They
-    /// live exactly as long as the target connection.
-    jumps: Vec<client::Handle<Client>>,
+    /// live at most as long as the target connection; shared with the target's
+    /// handler so a remote EOF tears them down too.
+    jumps: Arc<StdMutex<Vec<client::Handle<Client>>>>,
     remote: Arc<RemoteForwards>,
     leases: AtomicUsize,
     /// The target's identification line (`SSH-2.0-…`).
@@ -351,9 +353,7 @@ impl Connection {
     /// Closes the connection and its jump hosts now, whoever holds leases.
     pub async fn disconnect(&self) {
         let _ = self.inner.handle.disconnect(russh::Disconnect::ByApplication, "", "en").await;
-        for jump in self.inner.jumps.iter().rev() {
-            let _ = jump.disconnect(russh::Disconnect::ByApplication, "", "en").await;
-        }
+        disconnect_jumps(&self.inner.jumps).await;
     }
 
     /// The server's identification line, e.g. `SSH-2.0-OpenSSH_9.6`.
@@ -415,6 +415,7 @@ impl Connection {
 /// An interactive shell on a live connection.
 pub struct Shell {
     input: mpsc::UnboundedSender<Input>,
+    stop: watch::Sender<bool>,
     output: Mutex<mpsc::Receiver<Chunk>>,
     lease: Lease,
 }
@@ -440,9 +441,10 @@ impl Shell {
         let _ = self.input.send(Input::Resize(cols, rows));
     }
 
-    /// Closes the shell channel. The connection goes too, unless an SFTP
-    /// session opened on it is still in use.
+    /// Closes the shell channel, interrupting any stalled write. The
+    /// connection goes too, unless an SFTP session opened on it is still in use.
     pub async fn close(&self) {
+        let _ = self.stop.send(true);
         let _ = self.input.send(Input::Close);
         self.lease.release().await;
     }
@@ -450,6 +452,12 @@ impl Shell {
     /// The connection this shell runs on, for opening SFTP next to it.
     pub fn connection(&self) -> &Connection {
         self.lease.connection()
+    }
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
     }
 }
 
@@ -480,6 +488,7 @@ pub async fn connect_route(
     let prompter: Arc<dyn Prompter> = Arc::new(Timed { inner: prompter, clock: clock.clone() });
     let total = hops.len();
     let mut jumps: Vec<client::Handle<Client>> = Vec::new();
+    let target_jumps = Arc::new(StdMutex::new(Vec::new()));
     let mut remote = None;
     let mut ident = None;
     for (i, spec) in hops.into_iter().enumerate() {
@@ -487,7 +496,8 @@ pub async fn connect_route(
             prompter.hop(i, total, &spec.host);
         }
         let host = spec.host.clone();
-        let r = connect_hop(spec, i, proxy.as_ref(), jumps.last(), &known_hosts, &prompter, &clock, now_ms).await;
+        let on_disconnect = if i + 1 == total { Some(target_jumps.clone()) } else { None };
+        let r = connect_hop(spec, i, proxy.as_ref(), jumps.last(), on_disconnect, &known_hosts, &prompter, &clock, now_ms).await;
         match r {
             Ok((h, r, id)) => {
                 jumps.push(h);
@@ -507,15 +517,26 @@ pub async fn connect_route(
         }
     }
     let handle = jumps.pop().expect("the target was connected");
+    *target_jumps.lock().unwrap() = jumps;
+    if handle.is_closed() {
+        disconnect_jumps(&target_jumps).await;
+    }
     Ok(Connection {
         inner: Arc::new(ConnInner {
             handle,
-            jumps,
+            jumps: target_jumps,
             remote: remote.expect("the target was connected"),
             leases: AtomicUsize::new(0),
             ident: ident.expect("the target was connected"),
         }),
     })
+}
+
+async fn disconnect_jumps(jumps: &Arc<StdMutex<Vec<client::Handle<Client>>>>) {
+    let list = std::mem::take(&mut *jumps.lock().unwrap());
+    for jump in list.into_iter().rev() {
+        let _ = jump.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -524,6 +545,7 @@ async fn connect_hop(
     index: usize,
     proxy: Option<&ProxySpec>,
     through: Option<&client::Handle<Client>>,
+    on_disconnect: Option<Arc<StdMutex<Vec<client::Handle<Client>>>>>,
     known_hosts: &Arc<StdMutex<KnownHosts>>,
     prompter: &Arc<dyn Prompter>,
     clock: &PauseClock,
@@ -553,6 +575,7 @@ async fn connect_hop(
         now_ms,
         verdict: verdict.clone(),
         remote: remote.clone(),
+        jumps_on_disconnect: on_disconnect,
     };
 
     prompter.stage(Stage::Connecting);
@@ -663,18 +686,44 @@ impl Shell {
     });
 
     let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Input>();
+    let (stop_tx, mut stop_rx) = watch::channel(false);
     tokio::spawn(async move {
-        while let Some(input) = in_rx.recv().await {
-            let r = match input {
-                Input::Data(d) => write_half.data(&d[..]).await,
-                Input::Resize(c, r) => write_half.window_change(c, r, 0, 0).await,
-                Input::Close => {
-                    let _ = write_half.eof().await;
-                    let _ = write_half.close().await;
+        loop {
+            let input = tokio::select! {
+                biased;
+                _ = stop_rx.changed(), if !*stop_rx.borrow() => {
+                    let _ = tokio::time::timeout(Duration::from_millis(250), async {
+                        let _ = write_half.eof().await;
+                        let _ = write_half.close().await;
+                    })
+                    .await;
                     break;
                 }
+                msg = in_rx.recv() => match msg {
+                    Some(m) => m,
+                    None => break,
+                },
             };
-            if r.is_err() {
+            if *stop_rx.borrow() {
+                break;
+            }
+            let write_fut = async {
+                match input {
+                    Input::Data(d) => write_half.data(&d[..]).await,
+                    Input::Resize(c, r) => write_half.window_change(c, r, 0, 0).await,
+                    Input::Close => {
+                        let _ = write_half.eof().await;
+                        let _ = write_half.close().await;
+                        Err(russh::Error::Disconnect)
+                    }
+                }
+            };
+            let done = tokio::select! {
+                biased;
+                _ = stop_rx.changed() => true,
+                r = write_fut => r.is_err(),
+            };
+            if done {
                 break;
             }
         }
@@ -682,6 +731,7 @@ impl Shell {
 
         Shell {
             input: in_tx,
+            stop: stop_tx,
             output: Mutex::new(out_rx),
             lease,
         }
@@ -848,12 +898,23 @@ async fn decode_key(
     passphrase: Option<&str>,
     prompter: &dyn Prompter,
 ) -> Result<russh::keys::PrivateKey, SshError> {
-    match decode_secret_key(pem, passphrase) {
+    let norm = normalize_pem(pem);
+    let passphrase = passphrase.filter(|p| !p.is_empty());
+    if let Some(p) = passphrase
+        && let Ok(k) = decode_secret_key(&norm, Some(p))
+    {
+        return Ok(k);
+    }
+    match decode_secret_key(&norm, None) {
         Ok(k) => return Ok(k),
-        Err(e) if passphrase.is_some() => return Err(SshError::Key(e.to_string())),
+        Err(e) if !is_encrypted_key(&norm, &e) => return Err(SshError::Key(e.to_string())),
         Err(_) => {}
     }
-    // Probably encrypted and we have no passphrase: ask, a few times.
+    if let Some(cipher) = unsupported_legacy_cipher(&norm) {
+        return Err(SshError::Key(format!("unsupported encrypted PEM ({cipher})")));
+    }
+    // Encrypted (and either no passphrase was saved or the saved one did not
+    // unlock it): ask the user up to three times.
     for _ in 0..3 {
         let Some(p) = prompter
             .secret(SecretKind::KeyPassphrase, String::new())
@@ -861,7 +922,7 @@ async fn decode_key(
         else {
             return Err(SshError::Cancelled);
         };
-        if let Ok(k) = decode_secret_key(pem, Some(p.as_str())) {
+        if let Ok(k) = decode_secret_key(&norm, Some(p.as_str())) {
             return Ok(k);
         }
     }
@@ -878,10 +939,24 @@ pub(crate) struct Client {
     verdict: Arc<StdMutex<Option<bool>>>,
     remote: Arc<RemoteForwards>,
     ident: Arc<OnceLock<String>>,
+    jumps_on_disconnect: Option<Arc<StdMutex<Vec<client::Handle<Client>>>>>,
 }
 
 impl client::Handler for Client {
     type Error = russh::Error;
+
+    async fn disconnected(
+        &mut self,
+        _reason: DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        if let Some(jumps) = &self.jumps_on_disconnect {
+            let jumps = jumps.clone();
+            tokio::spawn(async move {
+                disconnect_jumps(&jumps).await;
+            });
+        }
+        Ok(())
+    }
 
     // The first channel (the shell, SFTP or a forward) records the
     // server's identification line; kex_done's types are not public.

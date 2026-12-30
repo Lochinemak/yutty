@@ -628,6 +628,51 @@ async fn server_ident_and_a_command_beside_the_shell() {
     shell.close().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_saved_passphrase_and_encrypted_pkcs8_prompt_and_unlock() {
+    let user = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let port = start(Some(user.public_key().clone()), host_key()).await;
+    let mut buf = Vec::new();
+    russh::keys::encode_pkcs8_pem_encrypted(&user, b"s3cret", 1000, &mut buf).unwrap();
+    let pkcs8 = Zeroizing::new(String::from_utf8(buf).unwrap().replace('\n', "\r\n"));
+    let kh = Arc::new(StdMutex::new(KnownHosts::default()));
+    let p = Arc::new(Script {
+        accept_host: true,
+        passphrase: Some("s3cret"),
+        ..Default::default()
+    });
+    // Saved passphrase is wrong: decode_key must fall back to prompting.
+    let creds = Credentials {
+        private_key: Some(pkcs8),
+        passphrase: pw("stale-wrong"),
+        ..Default::default()
+    };
+    let shell = connect_shell(spec(port, "carol", AuthMethod::Key, creds), kh.clone(), p, 1)
+        .await
+        .unwrap();
+    assert!(read_until(&shell, "\r\n").await.starts_with("hello"));
+    shell.close().await;
+
+    // An unencrypted PKCS#8 key still unlocks even if a stale passphrase is stored.
+    let mut plain_buf = Vec::new();
+    russh::keys::encode_pkcs8_pem(&user, &mut plain_buf).unwrap();
+    let plain_pkcs8 = Zeroizing::new(String::from_utf8(plain_buf).unwrap());
+    let no_prompt = Arc::new(Script {
+        accept_host: true,
+        ..Default::default()
+    });
+    let creds = Credentials {
+        private_key: Some(plain_pkcs8),
+        passphrase: pw("unused"),
+        ..Default::default()
+    };
+    let shell = connect_shell(spec(port, "carol", AuthMethod::Key, creds), kh, no_prompt, 1)
+        .await
+        .unwrap();
+    assert!(read_until(&shell, "\r\n").await.starts_with("hello"));
+    shell.close().await;
+}
+
 fn yutty_vault_probe() -> &'static str {
     "cat /etc/os-release 2>/dev/null || uname -a"
 }

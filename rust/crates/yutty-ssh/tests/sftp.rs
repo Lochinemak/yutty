@@ -429,3 +429,34 @@ async fn a_shell_and_sftp_share_one_connection() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(conn.is_closed());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dead_connection_fails_fast_without_waiting_for_timeout() {
+    let bin = require_sftp_server!();
+    let (_keep, real, root) = root();
+    let port = start(real, bin).await;
+    let conn = connected(port).await;
+    let sftp = conn.open_sftp().await.unwrap();
+
+    conn.disconnect().await;
+    // Wait briefly for the handle to observe the closed state.
+    let mut closed = false;
+    for _ in 0..20 {
+        if conn.is_closed() {
+            closed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(closed);
+
+    let start_at = std::time::Instant::now();
+    assert!(matches!(sftp.stat(&root).await, Err(SftpError::Connection(_))));
+    assert!(matches!(sftp.list(&root).await, Err(SftpError::Connection(_))));
+    assert!(matches!(sftp.exists(&root).await, Err(SftpError::Connection(_))));
+    assert!(
+        start_at.elapsed() < Duration::from_secs(2),
+        "dead channel should fail fast, took {:?}",
+        start_at.elapsed()
+    );
+}
